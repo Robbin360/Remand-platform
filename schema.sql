@@ -1,5 +1,5 @@
 -- =====================================================
--- REINS — SCHEMA COMPLETO (v0.4 - Security Gateway multi-tenant)
+-- REINS — SCHEMA COMPLETO (v0.5 - Security Gateway multi-tenant)
 -- =====================================================
 -- Instrucciones: pegá todo este archivo en Supabase → SQL Editor
 -- y ejecutalo. Es idempotente: no borra tablas ni datos existentes.
@@ -19,8 +19,13 @@ create table if not exists organizations (
   telegram_chat_id text,
   telegram_bot_token text,
   created_at timestamptz default now(),
-  updated_at timestamptz default now()
+  updated_at timestamptz default now(),
+  deleted_at timestamptz          -- tombstone: la org se neutraliza, nunca se borra
 );
+
+-- Idempotente: agrega la columna a bases ya creadas.
+alter table organizations add column if not exists deleted_at timestamptz;
+create index if not exists idx_organizations_deleted_at on organizations(deleted_at);
 
 -- =====================================================
 -- 2. AGENTES

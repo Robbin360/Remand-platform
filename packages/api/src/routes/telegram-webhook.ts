@@ -6,6 +6,75 @@ import { expireActionIfNeeded } from '../services/action-expiry.js';
 
 const router = Router();
 
+async function answerCallback(callbackId: string, text: string, token?: string | null): Promise<void> {
+  const botToken = token ?? process.env.TELEGRAM_BOT_TOKEN;
+  if (!botToken) return;
+  try {
+    const url = new URL(`https://api.telegram.org/bot${botToken}/answerCallbackQuery`);
+    url.searchParams.set('callback_query_id', callbackId);
+    url.searchParams.set('text', text);
+    await fetch(url, { signal: AbortSignal.timeout(10000) });
+  } catch {
+    // La UX de Telegram no debe romper la decisión.
+  }
+}
+
+async function editDecisionMessage(
+  token: string | null | undefined,
+  chatId: string | number,
+  messageId: string | number,
+  text: string
+): Promise<void> {
+  const botToken = token ?? process.env.TELEGRAM_BOT_TOKEN;
+  if (!botToken) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${botToken}/editMessageText`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: messageId,
+        text,
+        parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: [] }, // quita los botones
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    // Ídem: no afecta la decisión ya persistida.
+  }
+}
+
+function decisionText(status: string, decidedBy: string, row: any): string {
+  const label = status === 'approved' ? 'APROBADA ✅' : status === 'rejected' ? 'RECHAZADA ❌' : status.toUpperCase();
+  return (
+    `🛡️ *Reins — Acción ${label}*\n\n` +
+    `*Agente:* ${row.agent_id}\n` +
+    `*Acción:* ${row.action_type}\n` +
+    `*Recurso:* ${row.target_resource}\n` +
+    `*Sensibilidad:* ${row.sensitivity_level}\n\n` +
+    `_Decisión: ${status} por ${decidedBy}_`
+  );
+}
+
+async function auditRejection(
+  organizationId: string | null,
+  requestId: string,
+  reason: 'foreign_chat' | 'not_pending' | 'expired' | 'not_found' | 'invalid_callback',
+  actor: string,
+  extra: Record<string, unknown> = {}
+): Promise<void> {
+  await logAudit(
+    'approval.rejected',
+    'action_request',
+    requestId,
+    actor,
+    'human',
+    { reason, ...extra },
+    organizationId
+  );
+}
+
 router.post('/', async (req: Request, res: Response) => {
   // Validación de origen: solo Telegram conoce el secreto.
   // Fail-closed: si la variable no está configurada, se rechaza todo.
@@ -23,50 +92,80 @@ router.post('/', async (req: Request, res: Response) => {
   // Respondemos rápido a Telegram para evitar reintentos
   res.sendStatus(200);
 
-  if (!update?.callback_query) return;
+  const callback = update?.callback_query;
+  if (!callback) return;
 
-  const callback = update.callback_query;
+  const callbackId = callback.id;
   const [action, requestId] = (callback.data ?? '').split(':');
-
-  if (!action || !requestId) return;
-
-  const approved = action === 'approve';
-  const status = approved ? 'approved' : 'rejected';
   const decidedBy = `telegram_user_${callback.from?.id ?? 'unknown'}`;
   const chatId = callback.message?.chat?.id;
-  if (!chatId) return;
+  const messageId = callback.message?.message_id;
+  const globalToken = process.env.TELEGRAM_BOT_TOKEN;
 
-  // El chat debe estar asociado a una organización; la acción debe ser de ese org.
+  if (!action || !requestId || !chatId) {
+    await answerCallback(callbackId, 'Callback inválido', globalToken);
+    return;
+  }
+
+  if (action !== 'approve' && action !== 'reject') {
+    await answerCallback(callbackId, 'Acción desconocida', globalToken);
+    return;
+  }
+
+  // El chat debe estar asociado a una organización activa (no tombstoneada).
   const { data: org, error: orgError } = await supabase
     .from('organizations')
     .select('id, telegram_bot_token')
     .eq('telegram_chat_id', String(chatId))
+    .is('deleted_at', null)
     .maybeSingle();
 
   if (orgError || !org) {
     console.error('Webhook rechazado: chat no asociado a una organización');
+    await answerCallback(callbackId, 'Chat no autorizado', globalToken);
+    await auditRejection(null, requestId, 'foreign_chat', decidedBy, { chatId });
     return;
   }
 
+  const token = org.telegram_bot_token ?? globalToken;
+
   const { data: found, error: findError } = await supabase
     .from('action_requests')
-    .select('id, status, expires_at')
+    .select('*')
     .eq('id', requestId)
     .eq('organization_id', org.id)
     .single();
 
-  if (findError || !found) return;
+  if (findError || !found) {
+    await answerCallback(callbackId, 'Acción no encontrada', token);
+    await auditRejection(org.id, requestId, 'not_found', decidedBy);
+    return;
+  }
 
   const existing = await expireActionIfNeeded(found);
-  // Ya decidida o vencida: no auditar ni mutar la decisión.
-  if (existing.status !== 'pending') return;
 
+  if (existing.status === 'expired') {
+    await answerCallback(callbackId, 'Acción expirada', token);
+    await auditRejection(org.id, requestId, 'expired', decidedBy, { expires_at: existing.expires_at });
+    if (messageId) await editDecisionMessage(token, chatId, messageId, decisionText('expired', decidedBy, existing));
+    return;
+  }
+
+  // Ya decidida: no auditar action.decided ni mutar, pero sí cerrar el callback y el mensaje.
+  if (existing.status !== 'pending') {
+    await answerCallback(callbackId, `Acción ya ${existing.status}`, token);
+    await auditRejection(org.id, requestId, 'not_pending', decidedBy, { status: existing.status });
+    if (messageId) await editDecisionMessage(token, chatId, messageId, decisionText(existing.status, decidedBy, existing));
+    return;
+  }
+
+  const status = action === 'approve' ? 'approved' : 'rejected';
   const { data: row, error } = await supabase
     .from('action_requests')
     .update({
       status,
       decision_by: decidedBy,
-      decision_reason: approved ? 'Approved via Telegram' : 'Rejected via Telegram',
+      decision_reason: action === 'approve' ? 'Approved via Telegram' : 'Rejected via Telegram',
       decided_at: new Date().toISOString(),
     })
     .eq('id', requestId)
@@ -75,39 +174,29 @@ router.post('/', async (req: Request, res: Response) => {
     .select()
     .single();
 
-  // 0 filas: otra decisión ganó la carrera. No auditar ni mutar.
-  if (error || !row) return;
-
-  // Editamos el mensaje original para reflejar la decisión
-  const token = org.telegram_bot_token;
-  const messageId = callback.message?.message_id;
-
-  if (token && messageId) {
-    const newText =
-      `🛡️ *Reins — Acción ${approved ? 'APROBADA ✅' : 'RECHAZADA ❌'}*\n\n` +
-      `*Agente:* ${row.agent_id}\n` +
-      `*Acción:* ${row.action_type}\n` +
-      `*Recurso:* ${row.target_resource}\n` +
-      `*Sensibilidad:* ${row.sensitivity_level}\n\n` +
-      `_Decisión: ${status} por ${decidedBy}_`;
-
-    await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        message_id: messageId,
-        text: newText,
-        parse_mode: 'Markdown',
-      }),
-    }).catch(() => {});
+  // 0 filas: otra decisión ganó la carrera. No auditar action.decided ni mutar.
+  if (error || !row) {
+    await answerCallback(callbackId, 'Otra decisión ganó', token);
+    await auditRejection(org.id, requestId, 'not_pending', decidedBy, { race: true });
+    return;
   }
 
-  await logAudit('action.decided', 'action_request', row.id, decidedBy, 'human', {
-    status,
-    action_type: row.action_type,
-    target_resource: row.target_resource,
-  }, org.id);
+  await answerCallback(callbackId, status === 'approved' ? 'Acción aprobada' : 'Acción rechazada', token);
+  if (messageId) await editDecisionMessage(token, chatId, messageId, decisionText(status, decidedBy, row));
+
+  await logAudit(
+    'action.decided',
+    'action_request',
+    row.id,
+    decidedBy,
+    'human',
+    {
+      status,
+      action_type: row.action_type,
+      target_resource: row.target_resource,
+    },
+    org.id
+  );
 });
 
 export { router as telegramWebhookRouter };

@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { supabase } from '../lib/supabase.js';
 import { hashKey } from '../lib/keys.js';
+import { logAudit } from '../services/audit.js';
 
 const router = Router();
 
@@ -45,6 +46,65 @@ router.post('/', async (req: Request, res: Response) => {
     api_key: rawKey,
     warning: 'Store this key now. It is shown once and cannot be recovered (only its hash is kept).',
   });
+});
+
+// Tombstone formal: la organización se neutraliza, nunca se borra.
+// Las filas (y el audit_log append-only) se retienen.
+router.delete('/:id', async (req: Request, res: Response) => {
+  if (!(req as any).isAdmin) {
+    res.status(403).json({ error: 'Only the global admin key can tombstone organizations' });
+    return;
+  }
+
+  const parsedId = z.string().uuid().safeParse(req.params.id);
+  if (!parsedId.success) {
+    res.status(400).json({ error: 'Invalid organization id' });
+    return;
+  }
+
+  const { data: org, error: findError } = await supabase
+    .from('organizations')
+    .select('id, name, slug')
+    .eq('id', parsedId.data)
+    .is('deleted_at', null)
+    .maybeSingle();
+
+  if (findError || !org) {
+    res.status(404).json({ error: 'Organization not found or already tombstoned' });
+    return;
+  }
+
+  const deletedAt = new Date().toISOString();
+  const { error } = await supabase
+    .from('organizations')
+    .update({
+      api_key_hash: null,
+      telegram_chat_id: null,
+      telegram_bot_token: null,
+      deleted_at: deletedAt,
+    })
+    .eq('id', org.id);
+
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
+
+  await logAudit(
+    'org.tombstoned',
+    'organization',
+    org.id,
+    'admin:rest',
+    'human',
+    {
+      slug: org.slug,
+      deleted_at: deletedAt,
+      note: 'Organizations are tombstoned; append-only audit log is retained',
+    },
+    org.id
+  );
+
+  res.json({ tombstoned: org.id, deleted_at: deletedAt });
 });
 
 export { router as orgsRouter };

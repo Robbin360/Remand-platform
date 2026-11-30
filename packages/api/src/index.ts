@@ -11,6 +11,7 @@ import { mcpRouter } from './routes/mcp.js';
 import { orgsRouter } from './routes/orgs.js';
 import { supabase } from './lib/supabase.js';
 import { hashKey, keysEqual } from './lib/keys.js';
+import { APP_VERSION } from './lib/version.js';
 
 const app = express();
 const port = parseInt(process.env.PORT || '3001', 10);
@@ -75,6 +76,7 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
       .from('organizations')
       .select('id')
       .eq('api_key_hash', hashKey(token))
+      .is('deleted_at', null)
       .maybeSingle();
     if (org) {
       (req as any).isTenant = true;
@@ -87,7 +89,7 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
 });
 
 app.get('/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString(), version: '0.4.0' });
+  res.json({ status: 'ok', timestamp: new Date().toISOString(), version: APP_VERSION });
 });
 
 app.use('/v1/policy', policyRouter);
@@ -100,5 +102,5 @@ app.use('/webhook/telegram', telegramWebhookRouter);
 app.use('/mcp', mcpRouter);
 
 app.listen(port, () => {
-  console.log(`🚀 Reins API v0.4 listening on http://localhost:${port}`);
+  console.log(`🚀 Reins API v${APP_VERSION} listening on http://localhost:${port}`);
 });

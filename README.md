@@ -101,6 +101,9 @@ In your MCP config (Claude Desktop, Cursor, Windsurf), use your own URL and admi
 - **Append-only audit log** — Postgres triggers reject UPDATE/DELETE/TRUNCATE on `audit_log`; even the application can't erase it. Only the DB owner can disable the triggers.
 - **Webhook authentication** — Telegram callbacks are validated against a shared secret (fail-closed)
 - **Demo isolation** — the optional demo key runs in dry-run mode: evaluates policies, creates no rows, sends no notifications
+- **Tenant tombstoning** — `DELETE /v1/orgs/:id` (admin only) neutralizes the key and Telegram config and sets `deleted_at`; organization rows are never deleted. The append-only audit log is retained and its triggers are untouched.
+
+Version `0.5.0` is read from `packages/api/package.json` by both `/health` and the hosted MCP server (no hardcoded literals).
 
 ## Roadmap
 

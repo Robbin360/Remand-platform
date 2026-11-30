@@ -6,6 +6,7 @@ import { supabase } from '../lib/supabase.js';
 import { evaluatePolicy } from '../services/policy-engine.js';
 import { logAudit } from '../services/audit.js';
 import { expireActionIfNeeded } from '../services/action-expiry.js';
+import { APP_VERSION } from '../lib/version.js';
 
 const router = Router();
 
@@ -31,7 +32,7 @@ const actionShape = {
 };
 
 function buildServer(req: Request): McpServer {
-  const server = new McpServer({ name: 'reins', version: '0.4.0' });
+  const server = new McpServer({ name: 'reins', version: APP_VERSION });
   const isDemo = Boolean((req as any).isDemo);
   const orgId: string | null = (req as any).orgId ?? null;
 
