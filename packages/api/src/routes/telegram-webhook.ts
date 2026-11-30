@@ -113,20 +113,12 @@ router.post('/', async (req: Request, res: Response) => {
   }
 
   // El chat debe estar asociado a una organización activa (no tombstoneada).
-  let { data: org, error: orgError } = await supabase
+  const { data: org, error: orgError } = await supabase
     .from('organizations')
     .select('id, telegram_bot_token')
     .eq('telegram_chat_id', String(chatId))
     .is('deleted_at', null)
     .maybeSingle();
-
-  if (orgError?.message?.includes('deleted_at')) {
-    ({ data: org, error: orgError } = await supabase
-      .from('organizations')
-      .select('id, telegram_bot_token')
-      .eq('telegram_chat_id', String(chatId))
-      .maybeSingle());
-  }
 
   if (orgError || !org) {
     console.error('Webhook rechazado: chat no asociado a una organización');
