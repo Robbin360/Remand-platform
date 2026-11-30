@@ -72,12 +72,22 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
 
   // Tenant: hash de la key -> organización (aislamiento multi-tenant)
   if (token) {
-    const { data: org } = await supabase
+    const hash = hashKey(token);
+    let { data: org, error: orgError } = await supabase
       .from('organizations')
       .select('id')
-      .eq('api_key_hash', hashKey(token))
+      .eq('api_key_hash', hash)
       .is('deleted_at', null)
       .maybeSingle();
+    // Compatibilidad durante el despliegue: si la migración de deleted_at aún
+    // no se aplicó, no dejamos sin auth a los tenants existentes.
+    if (orgError?.message?.includes('deleted_at')) {
+      ({ data: org } = await supabase
+        .from('organizations')
+        .select('id')
+        .eq('api_key_hash', hash)
+        .maybeSingle());
+    }
     if (org) {
       (req as any).isTenant = true;
       (req as any).orgId = org.id;

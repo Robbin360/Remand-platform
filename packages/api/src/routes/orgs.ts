@@ -62,12 +62,20 @@ router.delete('/:id', async (req: Request, res: Response) => {
     return;
   }
 
-  const { data: org, error: findError } = await supabase
+  let { data: org, error: findError } = await supabase
     .from('organizations')
     .select('id, name, slug')
     .eq('id', parsedId.data)
     .is('deleted_at', null)
     .maybeSingle();
+
+  if (findError?.message?.includes('deleted_at')) {
+    ({ data: org, error: findError } = await supabase
+      .from('organizations')
+      .select('id, name, slug')
+      .eq('id', parsedId.data)
+      .maybeSingle());
+  }
 
   if (findError || !org) {
     res.status(404).json({ error: 'Organization not found or already tombstoned' });
@@ -86,6 +94,10 @@ router.delete('/:id', async (req: Request, res: Response) => {
     .eq('id', org.id);
 
   if (error) {
+    if (error.message.includes('deleted_at')) {
+      res.status(503).json({ error: 'Tombstone pending migration: apply organizations.deleted_at from schema.sql' });
+      return;
+    }
     res.status(500).json({ error: error.message });
     return;
   }
