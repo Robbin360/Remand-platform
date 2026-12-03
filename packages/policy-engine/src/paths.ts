@@ -126,6 +126,9 @@ export function isSystemPath(value: string, ctx: Pick<EvaluationContext, 'platfo
       'c:\\$recycle.bin',
     ].some((prefix) => normalized === prefix || normalized.startsWith(prefix + '\\'));
   }
+  // /var as a whole is not a system path: macOS keeps per-user temporary
+  // directories under /var/folders, and projects may legitimately live under
+  // /var/www. Only the sensitive system subtrees are denied.
   return [
     '/etc',
     '/usr',
@@ -135,11 +138,34 @@ export function isSystemPath(value: string, ctx: Pick<EvaluationContext, 'platfo
     '/dev',
     '/proc',
     '/sys',
-    '/var',
     '/library',
     '/system',
     '/applications',
     '/private/etc',
+    '/var/lib',
+    '/var/log',
+    '/var/db',
+    '/var/root',
+    '/var/spool',
+    '/var/audit',
+    '/var/backups',
+    '/var/cache',
+    '/var/crash',
+    '/var/mail',
+    '/var/empty',
+    '/var/run',
+    '/private/var/lib',
+    '/private/var/log',
+    '/private/var/db',
+    '/private/var/root',
+    '/private/var/spool',
+    '/private/var/audit',
+    '/private/var/backups',
+    '/private/var/cache',
+    '/private/var/crash',
+    '/private/var/mail',
+    '/private/var/empty',
+    '/private/var/run',
   ].some((prefix) => normalized === prefix || normalized.startsWith(prefix + '/'));
 }
 
@@ -151,6 +177,9 @@ export function isTempPath(value: string, ctx: EvaluationContext): boolean {
   tempRoots.add(normalizePath('/tmp', ctx));
   tempRoots.add(normalizePath('/var/tmp', ctx));
   tempRoots.add(normalizePath('/private/tmp', ctx));
+  // macOS per-user temporary directories.
+  tempRoots.add(normalizePath('/var/folders', ctx));
+  tempRoots.add(normalizePath('/private/var/folders', ctx));
   for (const root of tempRoots) {
     if (normalized === root || normalized.startsWith(root + api.sep)) return true;
   }

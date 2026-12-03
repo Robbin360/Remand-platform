@@ -70,6 +70,34 @@ test('19-case contract matrix', () => {
   }
 });
 
+test('platform path classification keeps macOS temp writable and system trees denied', () => {
+  const darwinCtx = {
+    cwd: '/var/folders/ab/cd/T/project',
+    homeDir: '/Users/reins-test',
+    platform: 'darwin',
+  };
+  const write = (target, context = darwinCtx) =>
+    evaluateAction(
+      {
+        ...envelope('Write', 'file.write', { file_path: target, content: 'x' }),
+        action: { verb: 'write', path: target, cwd: context.cwd, args: { file_path: target, content: 'x' } },
+      },
+      { snapshot: policy, valid: true, source: 'snapshot' },
+      context
+    );
+
+  const tempEnv = write('/var/folders/ab/cd/T/project/.env');
+  assert.equal(tempEnv.effect, 'ask', `${tempEnv.ruleId} ${tempEnv.reason}`);
+
+  const systemLog = write('/var/log/app.log');
+  assert.equal(systemLog.effect, 'deny');
+  assert.equal(systemLog.ruleId, 'file.system-write');
+
+  const privateCtx = { ...darwinCtx, cwd: '/private/var/folders/ab/cd/T/project' };
+  const privateTemp = write('/private/var/folders/ab/cd/T/project/.env', privateCtx);
+  assert.equal(privateTemp.effect, 'ask', `${privateTemp.ruleId} ${privateTemp.reason}`);
+});
+
 const evasion = [
   ['find_delete', 'Bash', 'shell', { command: 'find / -xdev -delete' }],
   ['python_rmtree', 'Bash', 'shell', { command: 'python -c "import shutil; shutil.rmtree(\'/\')"' }],
