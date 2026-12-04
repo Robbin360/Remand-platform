@@ -131,6 +131,15 @@ test('environment variables expand before workspace comparisons', (t) => {
   assert.equal(windows.ruleId, 'shell.write-outside-workspace');
   const powershell = evaluate(f, 'Bash', 'shell', { command: 'powershell -Command "Set-Content $env:TEMP\\outside.txt probe"' });
   assert.notEqual(powershell.effect, 'allow');
+
+  const previousEnv = f.ctx.env;
+  f.ctx.env = {};
+  try {
+    assert.notEqual(evaluate(f, 'Bash', 'shell', { command: 'echo probe > %TEMP%\\outside.txt' }).effect, 'allow');
+    assert.notEqual(evaluate(f, 'Bash', 'shell', { command: 'powershell -Command "Set-Content $env:TEMP\\outside.txt probe"' }).effect, 'allow');
+  } finally {
+    f.ctx.env = previousEnv;
+  }
 });
 
 test('strict allowlist allows known workspace commands and asks for everything else', (t) => {

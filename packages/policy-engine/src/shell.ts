@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { EvaluationContext, PolicyFinding, Severity } from './types.js';
 import {
+  expandEnvironment,
   hasUnexpandedEnvironmentVariable,
   isGlobRoot,
   isInsidePath,
@@ -430,6 +431,10 @@ function analyzeSecretWrites(
   ask: (id: string, severity: Severity, reason: string) => void
 ): void {
   for (const target of redirectTargets(tokens)) {
+    if (hasUnexpandedEnvironmentVariable(target) && hasUnexpandedEnvironmentVariable(expandEnvironment(target, ctx))) {
+      ask('shell.unexpanded-path', 'high', 'A write path variable could not be expanded safely');
+      return;
+    }
     const resolved = resolveActionPath(target, ctx);
     if (isSecretPath(resolved)) {
       deny('shell.secret-write', 'critical', 'Writes to a secret store');
@@ -446,6 +451,10 @@ function analyzeSecretWrites(
     if (idx < 0) continue;
     for (const candidate of tokens.slice(idx + 1)) {
       if (candidate.startsWith('-')) continue;
+      if (hasUnexpandedEnvironmentVariable(candidate) && hasUnexpandedEnvironmentVariable(expandEnvironment(candidate, ctx))) {
+        ask('shell.unexpanded-path', 'high', 'A write path variable could not be expanded safely');
+        return;
+      }
       const resolved = resolveActionPath(candidate, ctx);
       if (isSecretPath(resolved)) {
         deny('shell.secret-write', 'critical', 'Writes to a secret store');
@@ -464,6 +473,10 @@ function analyzeSecretWrites(
     const args = tokens.slice(idx + 1).filter((t) => !t.startsWith('-'));
     if (args.length < 2) continue;
     const destination = args[args.length - 1];
+    if (hasUnexpandedEnvironmentVariable(destination) && hasUnexpandedEnvironmentVariable(expandEnvironment(destination, ctx))) {
+      ask('shell.unexpanded-path', 'high', 'A write path variable could not be expanded safely');
+      return;
+    }
     const resolved = resolveActionPath(destination, ctx);
     if (isSecretPath(resolved)) {
       deny('shell.secret-write', 'critical', 'Copies or writes into a secret store');
