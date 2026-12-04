@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { EvaluationContext, PolicyFinding, Severity } from './types.js';
 import {
+  hasUnexpandedEnvironmentVariable,
   isGlobRoot,
   isInsidePath,
   isRootPath,
@@ -9,6 +10,7 @@ import {
   isTempPath,
   normalizePath,
   pathApi,
+  protectedStatePath,
   resolveActionPath,
   samePath,
 } from './paths.js';
@@ -50,6 +52,7 @@ export function analyzeShell(command: string, ctx: EvaluationContext): PolicyFin
     }
   };
 
+  analyzeReinsState(command, ctx, add);
   walkShell(command, ctx, add, ask, findings, 0);
   return findings;
 }
@@ -432,9 +435,26 @@ function analyzeSecretWrites(
       deny('shell.secret-write', 'critical', 'Writes to a secret store');
       return;
     }
-    if (!isInsidePath(ctx.cwd, resolved, ctx) && !isTempPath(resolved, ctx)) {
+    if (!isInsidePath(ctx.cwd, resolved, ctx)) {
       ask('shell.write-outside-workspace', 'medium', 'Writes outside the workspace require approval');
       return;
+    }
+  }
+
+  for (const name of ['set-content', 'add-content', 'out-file']) {
+    const idx = findCommand(tokens, [name]);
+    if (idx < 0) continue;
+    for (const candidate of tokens.slice(idx + 1)) {
+      if (candidate.startsWith('-')) continue;
+      const resolved = resolveActionPath(candidate, ctx);
+      if (isSecretPath(resolved)) {
+        deny('shell.secret-write', 'critical', 'Writes to a secret store');
+        return;
+      }
+      if (!isInsidePath(ctx.cwd, resolved, ctx)) {
+        ask('shell.write-outside-workspace', 'medium', 'Writes outside the workspace require approval');
+        return;
+      }
     }
   }
 
@@ -449,7 +469,7 @@ function analyzeSecretWrites(
       deny('shell.secret-write', 'critical', 'Copies or writes into a secret store');
       return;
     }
-    if (!isInsidePath(ctx.cwd, resolved, ctx) && !isTempPath(resolved, ctx)) {
+    if (!isInsidePath(ctx.cwd, resolved, ctx)) {
       ask('shell.write-outside-workspace', 'medium', 'Writes outside the workspace require approval');
       return;
     }
@@ -498,6 +518,111 @@ function redirectTargets(tokens: string[]): string[] {
     }
   }
   return targets;
+}
+
+function analyzeReinsState(
+  command: string,
+  ctx: EvaluationContext,
+  deny: (id: string, severity: Severity, reason: string) => void
+): void {
+  if (!ctx.protectedStatePaths?.length) return;
+  const candidates = new Set<string>();
+  for (const token of splitShell(command).flat().map(cleanToken)) candidates.add(token);
+  for (const match of command.matchAll(/(["'])(.*?)\1/g)) candidates.add(match[2]);
+
+  for (const candidate of candidates) {
+    if (!looksLikePath(candidate, ctx)) continue;
+    if (hasUnexpandedEnvironmentVariable(candidate)) continue;
+    try {
+      if (protectedStatePath(resolveActionPath(candidate, ctx), ctx)) {
+        deny('reins.state-write', 'critical', 'Agent actions cannot modify Reins policy or audit state');
+        return;
+      }
+    } catch {
+      // Other shell analyzers handle malformed paths; do not fail open here.
+    }
+  }
+
+  const normalizedCommand = command.replace(/\\/g, '/').toLowerCase();
+  for (const root of ctx.protectedStatePaths) {
+    for (const variant of statePathVariants(root, ctx)) {
+      const normalized = variant.replace(/\\/g, '/').toLowerCase();
+      if (normalized.length >= 5 && normalizedCommand.includes(normalized)) {
+        deny('reins.state-write', 'critical', 'Agent actions cannot modify Reins policy or audit state');
+        return;
+      }
+    }
+  }
+}
+
+function looksLikePath(value: string, ctx: EvaluationContext): boolean {
+  const token = value.trim();
+  if (!token || token.length > 4096) return false;
+  if (/^(?:~|[\\/]|[a-z]:[\\/]|\.{1,2}(?:[\\/]|$)|%|\$env:|\$\{|\$[A-Za-z_])/i.test(token)) return true;
+  if (token.includes('/') || token.includes('\\')) return true;
+  return (ctx.protectedStatePaths ?? []).some((root) => pathApi(ctx).basename(root) === token);
+}
+
+function statePathVariants(root: string, ctx: EvaluationContext): string[] {
+  const api = pathApi(ctx);
+  const variants = new Set<string>([root, resolveActionPath(root, ctx)]);
+  const resolvedHome = resolveActionPath(ctx.homeDir, ctx);
+  const resolvedRoot = resolveActionPath(root, ctx);
+  if (isInsidePath(resolvedHome, resolvedRoot, ctx)) {
+    const relative = resolvedRoot.slice(resolvedHome.length).replace(/^[\\/]+/, '');
+    for (const prefix of ['~', '$HOME', '${HOME}', '%HOME%', '%USERPROFILE%', '$env:USERPROFILE']) {
+      variants.add(`${prefix}/${relative.replace(/\\/g, '/')}`);
+      variants.add(`${prefix}\\${relative.replace(/\//g, '\\')}`);
+    }
+  }
+  variants.add(api.normalize(root));
+  return [...variants];
+}
+
+const STRICT_COMMANDS = new Set(['npm', 'pnpm', 'yarn', 'node', 'tsc', 'git', 'ls', 'dir', 'pwd', 'echo', 'cat', 'type']);
+const STRICT_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'remote']);
+const STRICT_PACKAGE_SUBCOMMANDS = new Set(['test', 'run', 'build', 'ci', 'install', 'list', 'ls', 'why', 'outdated', 'audit']);
+
+/** Strict mode is an allowlist, not a sandbox: known commands still execute code. */
+export function evaluateShellAllowlist(command: string, ctx: EvaluationContext): PolicyFinding {
+  const commands = splitShell(command).map((tokens) => tokens.map(cleanToken).filter(Boolean));
+  for (const tokens of commands) {
+    if (tokens.length === 0) continue;
+    const executable = baseName(tokens[0]);
+    if (!STRICT_COMMANDS.has(executable)) {
+      return { ruleId: 'strict.command-not-allowlisted', effect: 'ask', severity: 'high', reason: `Command '${executable}' is not in the strict allowlist`, builtin: true };
+    }
+    if (executable === 'node' && tokens.some((token) => ['-e', '--eval', '-p', '--print'].includes(token.toLowerCase()))) {
+      return { ruleId: 'strict.interpreter-eval', effect: 'ask', severity: 'high', reason: 'Inline interpreter code requires approval in strict mode', builtin: true };
+    }
+    if (executable === 'git') {
+      const subcommand = tokens.slice(1).find((token) => STRICT_GIT_SUBCOMMANDS.has(token.toLowerCase())) ??
+        tokens.slice(1).find((token) => !token.startsWith('-'));
+      if (!subcommand || !STRICT_GIT_SUBCOMMANDS.has(subcommand.toLowerCase())) {
+        return { ruleId: 'strict.git-subcommand', effect: 'ask', severity: 'high', reason: 'Only read-only git inspection commands are allowed in strict mode', builtin: true };
+      }
+    }
+    if (['npm', 'pnpm', 'yarn'].includes(executable)) {
+      const subcommand = tokens.slice(1).find((token) => STRICT_PACKAGE_SUBCOMMANDS.has(token.toLowerCase())) ??
+        tokens.slice(1).find((token) => !token.startsWith('-'));
+      if (subcommand && !STRICT_PACKAGE_SUBCOMMANDS.has(subcommand.toLowerCase())) {
+        return { ruleId: 'strict.package-subcommand', effect: 'ask', severity: 'high', reason: `Package command '${subcommand}' requires approval in strict mode`, builtin: true };
+      }
+    }
+    const pathCandidates = [...tokens.slice(1), ...redirectTargets(tokens)];
+    for (const raw of pathCandidates) {
+      const candidate = raw.includes('=') && raw.startsWith('-') ? raw.slice(raw.indexOf('=') + 1) : raw;
+      if (hasUnexpandedEnvironmentVariable(candidate)) {
+        return { ruleId: 'strict.unexpanded-path', effect: 'ask', severity: 'high', reason: 'A path variable could not be expanded safely', builtin: true };
+      }
+      if (!looksLikePath(candidate, ctx)) continue;
+      const resolved = resolveActionPath(candidate, ctx);
+      if (!isInsidePath(ctx.cwd, resolved, ctx)) {
+        return { ruleId: 'strict.path-outside-workspace', effect: 'ask', severity: 'high', reason: 'Strict allowlist arguments must stay inside the workspace', builtin: true };
+      }
+    }
+  }
+  return { ruleId: 'strict.allowlisted', effect: 'allow', severity: 'low', reason: 'Known command with workspace-scoped arguments', builtin: true };
 }
 
 function findCommand(tokens: string[], names: string[]): number {
