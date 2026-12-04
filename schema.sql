@@ -149,6 +149,12 @@ create index if not exists idx_audit_entity on audit_log(entity_type, entity_id)
 create index if not exists idx_audit_created on audit_log(created_at desc);
 create index if not exists idx_audit_org on audit_log(organization_id);
 
+-- Deduplicación idempotente del WAL local por tenant + instalación + secuencia.
+-- Los timestamps históricos viven en metadata->>'ts' y no restringen el ingest.
+create unique index if not exists idx_audit_hook_installation_seq
+  on audit_log(organization_id, entity_id, ((metadata->>'seq')))
+  where event_type = 'hook.wal' and entity_type = 'installation';
+
 -- =====================================================
 -- 6. PRESUPUESTOS (tracking de uso - adaptado a acciones)
 -- =====================================================

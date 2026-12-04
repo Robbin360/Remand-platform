@@ -76,6 +76,14 @@ Set these environment variables:
 | `TELEGRAM_CHAT_ID` | for approvals | Chat that receives approval requests |
 | `TELEGRAM_WEBHOOK_SECRET` | for approvals | Secret to validate Telegram webhook calls (fail-closed) |
 | `PORT` | optional | Default 3001 |
+| `REINS_AUDIT_SIGNING_PRIVATE_KEY` | for hook ingest | Ed25519 private key used to sign local-WAL checkpoints (never exposed by the API) |
+| `REINS_AUDIT_CHECKPOINT_KEY_ID` | optional | Checkpoint key ID; default `reins-audit-root-2026-12` |
+
+### Local hook audit ingest
+
+`POST /v1/audit/ingest` accepts batches of up to 100 `reins.audit.v1` records from a tenant key. Historical timestamps are accepted so an offline backlog can be replayed. Deduplication is tenant + `installationId` + `seq`: replaying the same hash is idempotent, while the same key with a different hash returns HTTP 409. The unique index is `idx_audit_hook_installation_seq` in `schema.sql`.
+
+A successful response contains `acceptedSeq` and an Ed25519-signed `reins.audit-checkpoint.v1`. The public verification key is pinned in `reins-mcp`; the signing private key must be configured only on the API host. The public dry-run demo key cannot ingest audit records. The 520-entry deployment verification is `tests/real-api/backlog.mjs` in `reins-mcp`.
 
 ### 4. Register the Telegram webhook
 

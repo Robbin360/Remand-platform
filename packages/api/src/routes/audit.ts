@@ -1,8 +1,107 @@
 import { Router, Request, Response } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { logAudit } from '../services/audit.js';
+import { signCheckpoint, validateIngestEntries, type HookAuditEntry } from '../services/checkpoint.js';
 
 const router = Router();
+
+router.post('/ingest', async (req: Request, res: Response) => {
+  const privateKey = process.env.REINS_AUDIT_SIGNING_PRIVATE_KEY;
+  const keyId = process.env.REINS_AUDIT_CHECKPOINT_KEY_ID ?? 'reins-audit-root-2026-12';
+  if (!privateKey) {
+    res.status(503).json({ error: 'audit checkpoint signing is not configured' });
+    return;
+  }
+  if (!(req as any).isTenant || !(req as any).orgId) {
+    res.status(403).json({ error: 'audit ingest requires a tenant API key' });
+    return;
+  }
+  const { entries, error } = validateIngestEntries(req.body?.entries);
+  if (error) {
+    res.status(400).json({ error });
+    return;
+  }
+
+  const organizationId = (req as any).orgId as string;
+  let acceptedSeq = 0;
+  let acknowledged: HookAuditEntry | null = null;
+
+  for (const entry of entries) {
+    const lookup = await supabase
+      .from('audit_log')
+      .select('id,metadata')
+      .eq('event_type', 'hook.wal')
+      .eq('entity_type', 'installation')
+      .eq('entity_id', entry.installationId)
+      .eq('organization_id', organizationId)
+      .eq('metadata->>seq', entry.seq)
+      .maybeSingle();
+
+    if (lookup.error) {
+      res.status(500).json({ error: lookup.error.message, acceptedSeq });
+      return;
+    }
+    if (lookup.data) {
+      const existing = lookup.data.metadata as { hash?: string };
+      if (existing?.hash !== entry.hash) {
+        res.status(409).json({ error: `installationId+seq ${entry.seq} already exists with a different hash`, acceptedSeq });
+        return;
+      }
+      // Idempotent replay of an already acknowledged record.
+      acceptedSeq = entry.seq;
+      acknowledged = entry;
+      continue;
+    }
+
+    const insert = await supabase.from('audit_log').insert({
+      event_type: 'hook.wal',
+      entity_type: 'installation',
+      entity_id: entry.installationId,
+      actor: 'reins-hook',
+      actor_role: 'hook',
+      metadata: entry,
+      organization_id: organizationId,
+    });
+    if (insert.error) {
+      // A concurrent replay may have inserted the same key after our lookup.
+      if (insert.error.code === '23505') {
+        const conflict = await supabase
+          .from('audit_log')
+          .select('metadata')
+          .eq('event_type', 'hook.wal')
+          .eq('entity_type', 'installation')
+          .eq('entity_id', entry.installationId)
+          .eq('organization_id', organizationId)
+          .eq('metadata->>seq', entry.seq)
+          .maybeSingle();
+        if (conflict.error) {
+          res.status(500).json({ error: conflict.error.message, acceptedSeq });
+          return;
+        }
+        if ((conflict.data?.metadata as { hash?: string } | null)?.hash !== entry.hash) {
+          res.status(409).json({ error: `installationId+seq ${entry.seq} already exists with a different hash`, acceptedSeq });
+          return;
+        }
+        acceptedSeq = entry.seq;
+        acknowledged = entry;
+        continue;
+      }
+      res.status(500).json({ error: insert.error.message, acceptedSeq });
+      return;
+    }
+    acceptedSeq = entry.seq;
+    acknowledged = entry;
+  }
+
+  if (!acknowledged) {
+    res.status(500).json({ error: 'no entry was acknowledged', acceptedSeq });
+    return;
+  }
+  res.json({
+    acceptedSeq,
+    checkpoint: signCheckpoint(acknowledged, privateKey, keyId),
+  });
+});
 
 router.get('/', async (req: Request, res: Response) => {
   const limit = Math.min(parseInt(req.query.limit as string) || 50, 200);
