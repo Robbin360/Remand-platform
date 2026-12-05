@@ -22,6 +22,11 @@ test('historical timestamps and a 520-entry-style ordered batch are accepted', (
   assert.equal(result.entries[0].ts, '2020-01-01T00:00:00.000Z');
 });
 
+test('ingest rejects non-UUID installation IDs with 400-class validation', () => {
+  assert.match(validateIngestEntries([entry(1, { installationId: 'not-a-uuid' })]).error, /valid UUID/);
+  assert.match(validateIngestEntries([entry(1, { installationId: '12345678' })]).error, /valid UUID/);
+});
+
 test('ingest rejects mixed installations, sequence regressions and malformed hashes', () => {
   assert.match(validateIngestEntries([entry(1), entry(2, { installationId: '22222222-2222-4222-8222-222222222222' })]).error, /one installationId/);
   assert.match(validateIngestEntries([entry(2), entry(2)]).error, /strictly increasing/);

@@ -49,8 +49,8 @@ export function validateIngestEntries(raw: unknown): { entries: HookAuditEntry[]
       return { entries: [], error: 'each entry must be an object' };
     }
     if (entry.schema !== 'reins.audit.v1') return { entries: [], error: 'entry schema must be reins.audit.v1' };
-    if (typeof entry.installationId !== 'string' || entry.installationId.length < 8) {
-      return { entries: [], error: 'invalid installationId' };
+    if (typeof entry.installationId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(entry.installationId)) {
+      return { entries: [], error: 'installationId must be a valid UUID' };
     }
     if (installationId !== null && entry.installationId !== installationId) {
       return { entries: [], error: 'a batch must contain one installationId' };
