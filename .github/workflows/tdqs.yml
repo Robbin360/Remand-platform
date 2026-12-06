@@ -1,0 +1,40 @@
+name: tdqs
+
+on:
+  push:
+    paths:
+      - packages/api/src/mcp-definitions.ts
+      - packages/api/src/routes/mcp.ts
+      - .github/workflows/tdqs.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Score all tools and enforce tier B
+        env:
+          TDQS_API_KEY: ${{ secrets.TDQS_API_KEY }}
+        run: >
+          npx -y mcp-tdqs score
+          --url https://reins-api.onrender.com/mcp
+          --header "Authorization: Bearer reins_demo_public_2026"
+          --hosted https://tdqs.dev
+          --api-key "$TDQS_API_KEY"
+          --fail-under B
+          --format json
+          --output tdqs-results.json
+
+      - name: Upload TDQS report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdqs-results
+          path: tdqs-results.json
+          if-no-files-found: warn
+          retention-days: 30
