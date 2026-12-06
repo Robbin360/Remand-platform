@@ -1,12 +1,12 @@
 import { Router, Request, Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { z } from 'zod';
 import { supabase } from '../lib/supabase.js';
 import { evaluatePolicy } from '../services/policy-engine.js';
 import { logAudit } from '../services/audit.js';
 import { expireActionIfNeeded } from '../services/action-expiry.js';
 import { APP_VERSION } from '../lib/version.js';
+import { toolDefinitions } from '../mcp-definitions.js';
 
 const router = Router();
 
@@ -21,27 +21,17 @@ router.get('/.well-known/glama.json', (_req: Request, res: Response) => {
   res.end(body);
 });
 
-const actionShape = {
-  agent_id: z.string(),
-  action_type: z.string(),
-  target_resource: z.string(),
-  sensitivity_level: z.enum(['public', 'internal', 'confidential', 'restricted']),
-  environment: z.enum(['staging', 'production']).optional(),
-  urgency: z.enum(['low', 'normal', 'critical']).optional(),
-  reason: z.string().optional(),
-};
-
 function buildServer(req: Request): McpServer {
   const server = new McpServer({ name: 'reins', version: APP_VERSION });
   const isDemo = Boolean((req as any).isDemo);
   const orgId: string | null = (req as any).orgId ?? null;
 
-  server.tool('check_policy', 'Dry-run security policy evaluation', actionShape, async (args) => {
+  server.registerTool('check_policy', toolDefinitions.check_policy, async (args) => {
     const decision = await evaluatePolicy(args as any, orgId);
-    return { content: [{ type: 'text', text: JSON.stringify(decision) }] };
+    return { content: [{ type: 'text', text: JSON.stringify(decision) }], structuredContent: { ...decision } };
   });
 
-  server.tool('request_action', 'Request an action through the security gateway', actionShape, async (args) => {
+  server.registerTool('request_action', toolDefinitions.request_action, async (args) => {
     const decision = await evaluatePolicy(args as any, orgId);
     if (isDemo) {
       return { content: [{ type: 'text', text: JSON.stringify({ ...decision, demo: true }) }] };
@@ -67,10 +57,10 @@ function buildServer(req: Request): McpServer {
       .single();
     if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
     await logAudit('action.created', 'action_request', row.id, args.agent_id, null, { ...args, decision }, orgId);
-    return { content: [{ type: 'text', text: JSON.stringify({ ...row, decision }) }] };
+    return { content: [{ type: 'text', text: JSON.stringify({ ...row, decision }) }], structuredContent: { ...row, decision } };
   });
 
-  server.tool('approve_action', 'Approve a pending action by id (human confirms in chat)', { id: z.string() }, async ({ id }) => {
+  server.registerTool('approve_action', toolDefinitions.approve_action, async ({ id }) => {
     let query = supabase.from('action_requests').select('*').eq('id', id);
     if (orgId) query = query.eq('organization_id', orgId);
     const { data: found, error: findErr } = await query.single();
@@ -86,10 +76,20 @@ function buildServer(req: Request): McpServer {
       .eq('id', id).eq('status', 'pending').select().single();
     if (error || !row) return { content: [{ type: 'text', text: 'Update failed' }] };
     await logAudit('action.decided', 'action_request', row.id, 'human:chat', 'human', { status: 'approved' }, orgId);
-    return { content: [{ type: 'text', text: `APPROVED ${id}` }] };
+    return {
+      content: [{ type: 'text', text: `APPROVED ${id}` }],
+      structuredContent: {
+        outcome: 'APPROVED' as const,
+        id,
+        status: 'approved' as const,
+        decision_by: row.decision_by,
+        decision_reason: row.decision_reason,
+        decided_at: row.decided_at,
+      },
+    };
   });
 
-  server.tool('reject_action', 'Reject a pending action by id (human denies in chat)', { id: z.string() }, async ({ id }) => {
+  server.registerTool('reject_action', toolDefinitions.reject_action, async ({ id }) => {
     let query = supabase.from('action_requests').select('*').eq('id', id);
     if (orgId) query = query.eq('organization_id', orgId);
     const { data: found, error: findErr } = await query.single();
@@ -105,10 +105,20 @@ function buildServer(req: Request): McpServer {
       .eq('id', id).eq('status', 'pending').select().single();
     if (error || !row) return { content: [{ type: 'text', text: 'Update failed' }] };
     await logAudit('action.decided', 'action_request', row.id, 'human:chat', 'human', { status: 'rejected' }, orgId);
-    return { content: [{ type: 'text', text: `REJECTED ${id}` }] };
+    return {
+      content: [{ type: 'text', text: `REJECTED ${id}` }],
+      structuredContent: {
+        outcome: 'REJECTED' as const,
+        id,
+        status: 'rejected' as const,
+        decision_by: row.decision_by,
+        decision_reason: row.decision_reason,
+        decided_at: row.decided_at,
+      },
+    };
   });
 
-  server.tool('get_audit_trail', 'Read recent audit entries', { limit: z.number().min(1).max(200).optional() }, async ({ limit }) => {
+  server.registerTool('get_audit_trail', toolDefinitions.get_audit_trail, async ({ limit }) => {
     const effectiveLimit = limit ?? 20;
     let query = supabase.from('audit_log').select('*').order('created_at', { ascending: false }).limit(effectiveLimit);
     if (orgId) query = query.eq('organization_id', orgId);
@@ -120,29 +130,18 @@ function buildServer(req: Request): McpServer {
         rows: data?.length ?? 0,
       }, orgId);
     }
-    return { content: [{ type: 'text', text: JSON.stringify(data) }] };
+    return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: { entries: data ?? [], count: data?.length ?? 0 } };
   });
 
-  server.tool('list_policies', 'List policies that apply to you (your own + global defaults)', {}, async () => {
+  server.registerTool('list_policies', toolDefinitions.list_policies, async () => {
     let q = supabase.from('policies').select('*').eq('is_active', true).order('priority', { ascending: true });
     if (orgId) q = q.or(`organization_id.is.null,organization_id.eq.${orgId}`);
     const { data, error } = await q;
     if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
-    return { content: [{ type: 'text', text: JSON.stringify(data) }] };
+    return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: { policies: data ?? [], count: data?.length ?? 0 } };
   });
 
-  server.tool('add_policy', 'Create a security policy for your organization', {
-    name: z.string(),
-    description: z.string().optional(),
-    action_type: z.string().optional(),
-    target_resource: z.string().optional(),
-    sensitivity_level: z.enum(['public', 'internal', 'confidential', 'restricted']).optional(),
-    environment: z.enum(['staging', 'production']).optional(),
-    requires_approval: z.boolean().optional(),
-    auto_approve: z.boolean().optional(),
-    hard_block: z.boolean().optional(),
-    priority: z.number().optional(),
-  }, async (args) => {
+  server.registerTool('add_policy', toolDefinitions.add_policy, async (args) => {
     if (isDemo) return { content: [{ type: 'text', text: 'Demo key cannot create policies. Use a tenant key.' }] };
     const { data, error } = await supabase.from('policies').insert({
       organization_id: orgId,
@@ -159,7 +158,42 @@ function buildServer(req: Request): McpServer {
     }).select().single();
     if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
     await logAudit('policy.created', 'policy', data.id, 'human:chat', 'human', { name: args.name }, orgId);
-    return { content: [{ type: 'text', text: JSON.stringify(data) }] };
+    return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
+  });
+
+  server.registerTool('update_policy', toolDefinitions.update_policy, async (args) => {
+    if (isDemo) return { content: [{ type: 'text', text: 'Demo key cannot update policies. Use a tenant key.' }] };
+    const { id, ...changes } = args;
+    let query = supabase.from('policies').update(changes).eq('id', id);
+    if (orgId) query = query.eq('organization_id', orgId);
+    const { data, error } = await query.select().single();
+    if (error || !data) return { content: [{ type: 'text', text: 'Policy not found or not accessible' }] };
+    await logAudit('policy.updated', 'policy', data.id, 'human:chat', 'human', changes, orgId);
+    return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
+  });
+
+  server.registerTool('delete_policy', toolDefinitions.delete_policy, async ({ id }) => {
+    if (isDemo) return { content: [{ type: 'text', text: 'Demo key cannot delete policies. Use a tenant key.' }] };
+    let query = supabase.from('policies').update({ is_active: false }).eq('id', id);
+    if (orgId) query = query.eq('organization_id', orgId);
+    const { data, error } = await query.select().single();
+    if (error || !data) return { content: [{ type: 'text', text: 'Policy not found or not accessible' }] };
+    await logAudit('policy.deleted', 'policy', data.id, 'human:chat', 'human', {}, orgId);
+    return { content: [{ type: 'text', text: JSON.stringify({ deleted: data.id }) }], structuredContent: { deleted: data.id } };
+  });
+
+  server.registerTool('list_pending_actions', toolDefinitions.list_pending_actions, async ({ limit }) => {
+    const effectiveLimit = limit ?? 50;
+    let query = supabase
+      .from('action_requests')
+      .select('*')
+      .eq('status', 'pending')
+      .order('created_at', { ascending: true })
+      .limit(effectiveLimit);
+    if (orgId) query = query.eq('organization_id', orgId);
+    const { data, error } = await query;
+    if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
+    return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: { actions: data ?? [], count: data?.length ?? 0 } };
   });
 
   return server;
