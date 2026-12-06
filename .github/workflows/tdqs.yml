@@ -14,11 +14,13 @@ permissions:
 jobs:
   score:
     runs-on: ubuntu-latest
+    env:
+      TDQS_API_KEY: ${{ secrets.TDQS_API_KEY }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Score all tools and enforce tier B
-        if: ${{ secrets.TDQS_API_KEY != '' }}
+        if: ${{ env.TDQS_API_KEY != '' }}
         env:
           TDQS_API_KEY: ${{ secrets.TDQS_API_KEY }}
         run: >
