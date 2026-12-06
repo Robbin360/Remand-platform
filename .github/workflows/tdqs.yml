@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   score:
+    if: ${{ secrets.TDQS_API_KEY != '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
