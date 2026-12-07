@@ -9,8 +9,7 @@ import { budgetRouter } from './routes/budget.js';
 import { mcpRouter } from './routes/mcp.js';
 import { orgsRouter } from './routes/orgs.js';
 import { keysEqual } from './lib/keys.js';
-import { supabase } from './lib/supabase.js';
-import { hashKey } from './lib/keys.js';
+import { resolveTenantKey } from './lib/auth.js';
 import { APP_VERSION } from './lib/version.js';
 
 export function createApp() {
@@ -19,7 +18,7 @@ export function createApp() {
   app.use(cors());
   app.use(express.json());
 
-  // Auth middleware: admin global, demo read-only, or tenant by key hash.
+  // Auth middleware: admin global, demo read-only, or tenant key (agent | approver role).
   const API_KEY = process.env.REINS_API_KEY;
   const DEMO_KEY = process.env.REINS_DEMO_KEY;
 
@@ -34,6 +33,7 @@ export function createApp() {
       if (process.env.NODE_ENV === 'production') {
         return res.status(503).json({ error: 'API authentication is not configured' });
       }
+      (req as any).role = 'admin';
       return next();
     }
 
@@ -43,6 +43,7 @@ export function createApp() {
     // Global admin (env key): sees everything, no org
     if (keysEqual(token, API_KEY)) {
       (req as any).isAdmin = true;
+      (req as any).role = 'admin';
       (req as any).orgId = null;
       return next();
     }
@@ -56,6 +57,7 @@ export function createApp() {
         (req.method === 'POST' && req.path === '/mcp');
       if (allowed) {
         (req as any).isDemo = true;
+        (req as any).role = 'demo';
         (req as any).orgId = '00000000-0000-0000-0000-000000000000';
         return next();
       }
@@ -66,15 +68,12 @@ export function createApp() {
 
     // Tenant: key hash -> organization + role (multi-tenant isolation)
     if (token) {
-      const { data: org } = await supabase
-        .from('organizations')
-        .select('id')
-        .eq('api_key_hash', hashKey(token))
-        .is('deleted_at', null)
-        .maybeSingle();
-      if (org) {
+      const caller = await resolveTenantKey(token);
+      if (caller) {
         (req as any).isTenant = true;
-        (req as any).orgId = org.id;
+        (req as any).role = caller.role;
+        (req as any).orgId = caller.orgId;
+        (req as any).keyId = caller.keyId;
         return next();
       }
     }

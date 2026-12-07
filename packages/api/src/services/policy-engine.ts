@@ -1,5 +1,6 @@
 import { supabase } from '../lib/supabase.js';
 import type { PolicyDecision, PurchaseRequest } from '../types/shared.js';
+import { isTrustedPolicy } from './policy-authorship.js';
 
 export async function evaluatePolicy(
   data: PurchaseRequest,
@@ -77,6 +78,13 @@ export async function evaluatePolicy(
         reason: `Outside work hours (${policy.work_hours_start}-${policy.work_hours_end}): ${policy.description || policy.name}`,
         policy_id: policy.id,
       };
+    }
+
+    // An auto_approve can only loosen enforcement, so it must come from a trusted author.
+    // Legacy tenant rows (created before roles existed, possibly by the agent itself)
+    // may still tighten (hard_block / requires_approval) but never auto-approve.
+    if (policy.auto_approve && policy.organization_id !== null && !isTrustedPolicy(policy)) {
+      continue;
     }
 
     if (policy.auto_approve) {

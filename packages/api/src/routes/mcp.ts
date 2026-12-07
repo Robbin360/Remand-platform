@@ -7,11 +7,13 @@ import { logAudit } from '../services/audit.js';
 import { expireActionIfNeeded } from '../services/action-expiry.js';
 import { APP_VERSION } from '../lib/version.js';
 import { toolDefinitions } from '../mcp-definitions.js';
+import { APPROVER_REQUIRED_MESSAGE, APPROVER_TOOLS, actorFor, callerOf, canApprove, type Caller } from '../lib/auth.js';
+import { authorshipForInsert, authorshipForUpdate } from '../services/policy-authorship.js';
 
 const router = Router();
 
-// Verificación de ownership de Glama: público, sin auth, sin redirect, antes del handler MCP.
-// JSON verbatim exacto de Glama + Content-Type exacto "application/json" (sin charset).
+// Glama ownership verification: public, no auth, no redirect, served before the MCP handler.
+// Exact verbatim JSON from Glama + exact Content-Type "application/json" (no charset).
 router.get('/.well-known/glama.json', (_req: Request, res: Response) => {
   const body = `{
   "$schema": "https://glama.ai/mcp/schemas/connector.json",
@@ -21,10 +23,27 @@ router.get('/.well-known/glama.json', (_req: Request, res: Response) => {
   res.end(body);
 });
 
+/**
+ * Error result. isError results are exempt from outputSchema validation in the MCP SDK,
+ * so every failure branch returns isError: true (fixes "has an output schema but no
+ * structured content was provided" on demo/error branches).
+ */
+function fail(text: string) {
+  return { content: [{ type: 'text' as const, text }], isError: true };
+}
+
+function forbidden(tool: string) {
+  return fail(`403 Forbidden: ${tool} — ${APPROVER_REQUIRED_MESSAGE}`);
+}
+
 function buildServer(req: Request): McpServer {
   const server = new McpServer({ name: 'reins', version: APP_VERSION });
-  const isDemo = Boolean((req as any).isDemo);
-  const orgId: string | null = (req as any).orgId ?? null;
+  const caller: Caller = callerOf(req);
+  const isDemo = caller.role === 'demo';
+  const orgId = caller.orgId;
+  // Defense in depth: the HTTP gate in router.post already answers 403, but every
+  // approver tool re-checks the role so a future transport cannot bypass it.
+  const approver = canApprove(caller);
 
   server.registerTool('check_policy', toolDefinitions.check_policy, async (args) => {
     const decision = await evaluatePolicy(args as any, orgId);
@@ -34,7 +53,8 @@ function buildServer(req: Request): McpServer {
   server.registerTool('request_action', toolDefinitions.request_action, async (args) => {
     const decision = await evaluatePolicy(args as any, orgId);
     if (isDemo) {
-      return { content: [{ type: 'text', text: JSON.stringify({ ...decision, demo: true }) }] };
+      const dryRun = { ...args, decision, dry_run: true as const };
+      return { content: [{ type: 'text', text: JSON.stringify(dryRun) }], structuredContent: dryRun };
     }
     const { data: row, error } = await supabase
       .from('action_requests')
@@ -55,67 +75,51 @@ function buildServer(req: Request): McpServer {
       })
       .select()
       .single();
-    if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
-    await logAudit('action.created', 'action_request', row.id, args.agent_id, null, { ...args, decision }, orgId);
+    if (error) return fail(`Error: ${error.message}`);
+    await logAudit('action.created', 'action_request', row.id, args.agent_id, 'agent', { ...args, decision, key_id: caller.keyId }, orgId);
     return { content: [{ type: 'text', text: JSON.stringify({ ...row, decision }) }], structuredContent: { ...row, decision } };
   });
 
-  server.registerTool('approve_action', toolDefinitions.approve_action, async ({ id }) => {
+  async function decide(id: string, status: 'approved' | 'rejected') {
     let query = supabase.from('action_requests').select('*').eq('id', id);
     if (orgId) query = query.eq('organization_id', orgId);
     const { data: found, error: findErr } = await query.single();
-    if (findErr || !found) return { content: [{ type: 'text', text: 'Action not found or not accessible' }] };
+    if (findErr || !found) return fail('Action not found or not accessible');
 
     const existing = await expireActionIfNeeded(found);
-    if (existing.status === 'expired') return { content: [{ type: 'text', text: 'Error: Action has expired' }] };
-    if (existing.status !== 'pending') return { content: [{ type: 'text', text: 'Error: Action is not pending' }] };
+    if (existing.status === 'expired') return fail('Error: Action has expired');
+    if (existing.status !== 'pending') return fail('Error: Action is not pending');
 
+    const { actor, actorRole } = actorFor(caller, 'mcp');
+    const verb = status === 'approved' ? 'Approved' : 'Rejected';
     const { data: row, error } = await supabase
       .from('action_requests')
-      .update({ status: 'approved', decision_by: 'human:chat', decision_reason: 'Approved via chat', decided_at: new Date().toISOString() })
+      .update({ status, decision_by: actor, decision_reason: `${verb} with an approver key via MCP`, decided_at: new Date().toISOString() })
       .eq('id', id).eq('status', 'pending').select().single();
-    if (error || !row) return { content: [{ type: 'text', text: 'Update failed' }] };
-    await logAudit('action.decided', 'action_request', row.id, 'human:chat', 'human', { status: 'approved' }, orgId);
+    if (error || !row) return fail('Update failed');
+    await logAudit('action.decided', 'action_request', row.id, actor, actorRole, { status, auth: caller.role === 'admin' ? 'admin_key' : 'approver_key', key_id: caller.keyId }, orgId);
+    const outcome = status === 'approved' ? ('APPROVED' as const) : ('REJECTED' as const);
     return {
-      content: [{ type: 'text', text: `APPROVED ${id}` }],
+      content: [{ type: 'text' as const, text: `${outcome} ${id}` }],
       structuredContent: {
-        outcome: 'APPROVED' as const,
+        outcome,
         id,
-        status: 'approved' as const,
+        status,
         decision_by: row.decision_by,
         decision_reason: row.decision_reason,
         decided_at: row.decided_at,
       },
     };
+  }
+
+  server.registerTool('approve_action', toolDefinitions.approve_action, async ({ id }) => {
+    if (!approver) return forbidden('approve_action');
+    return decide(id, 'approved') as any;
   });
 
   server.registerTool('reject_action', toolDefinitions.reject_action, async ({ id }) => {
-    let query = supabase.from('action_requests').select('*').eq('id', id);
-    if (orgId) query = query.eq('organization_id', orgId);
-    const { data: found, error: findErr } = await query.single();
-    if (findErr || !found) return { content: [{ type: 'text', text: 'Action not found or not accessible' }] };
-
-    const existing = await expireActionIfNeeded(found);
-    if (existing.status === 'expired') return { content: [{ type: 'text', text: 'Error: Action has expired' }] };
-    if (existing.status !== 'pending') return { content: [{ type: 'text', text: 'Error: Action is not pending' }] };
-
-    const { data: row, error } = await supabase
-      .from('action_requests')
-      .update({ status: 'rejected', decision_by: 'human:chat', decision_reason: 'Rejected via chat', decided_at: new Date().toISOString() })
-      .eq('id', id).eq('status', 'pending').select().single();
-    if (error || !row) return { content: [{ type: 'text', text: 'Update failed' }] };
-    await logAudit('action.decided', 'action_request', row.id, 'human:chat', 'human', { status: 'rejected' }, orgId);
-    return {
-      content: [{ type: 'text', text: `REJECTED ${id}` }],
-      structuredContent: {
-        outcome: 'REJECTED' as const,
-        id,
-        status: 'rejected' as const,
-        decision_by: row.decision_by,
-        decision_reason: row.decision_reason,
-        decided_at: row.decided_at,
-      },
-    };
+    if (!approver) return forbidden('reject_action');
+    return decide(id, 'rejected') as any;
   });
 
   server.registerTool('get_audit_trail', toolDefinitions.get_audit_trail, async ({ limit }) => {
@@ -123,9 +127,9 @@ function buildServer(req: Request): McpServer {
     let query = supabase.from('audit_log').select('*').order('created_at', { ascending: false }).limit(effectiveLimit);
     if (orgId) query = query.eq('organization_id', orgId);
     const { data, error } = await query;
-    if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
+    if (error) return fail(`Error: ${error.message}`);
     if (!isDemo) {
-      await logAudit('audit.read', 'audit_log', null, 'agent:mcp', null, {
+      await logAudit('audit.read', 'audit_log', null, caller.role === 'approver' ? `approver_key:${caller.keyId}` : 'agent:mcp', caller.role, {
         limit: effectiveLimit,
         rows: data?.length ?? 0,
       }, orgId);
@@ -134,15 +138,17 @@ function buildServer(req: Request): McpServer {
   });
 
   server.registerTool('list_policies', toolDefinitions.list_policies, async () => {
+    if (!approver) return forbidden('list_policies');
     let q = supabase.from('policies').select('*').eq('is_active', true).order('priority', { ascending: true });
     if (orgId) q = q.or(`organization_id.is.null,organization_id.eq.${orgId}`);
     const { data, error } = await q;
-    if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
+    if (error) return fail(`Error: ${error.message}`);
     return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: { policies: data ?? [], count: data?.length ?? 0 } };
   });
 
   server.registerTool('add_policy', toolDefinitions.add_policy, async (args) => {
-    if (isDemo) return { content: [{ type: 'text', text: 'Demo key cannot create policies. Use a tenant key.' }] };
+    if (!approver) return forbidden('add_policy');
+    const { actor, actorRole } = actorFor(caller, 'mcp');
     const { data, error } = await supabase.from('policies').insert({
       organization_id: orgId,
       name: args.name,
@@ -155,34 +161,38 @@ function buildServer(req: Request): McpServer {
       auto_approve: args.auto_approve ?? false,
       hard_block: args.hard_block ?? false,
       priority: args.priority ?? 100,
+      ...authorshipForInsert(caller, actor),
     }).select().single();
-    if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
-    await logAudit('policy.created', 'policy', data.id, 'human:chat', 'human', { name: args.name }, orgId);
+    if (error) return fail(`Error: ${error.message}`);
+    await logAudit('policy.created', 'policy', data.id, actor, actorRole, { name: args.name, key_id: caller.keyId }, orgId);
     return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
   });
 
   server.registerTool('update_policy', toolDefinitions.update_policy, async (args) => {
-    if (isDemo) return { content: [{ type: 'text', text: 'Demo key cannot update policies. Use a tenant key.' }] };
+    if (!approver) return forbidden('update_policy');
+    const { actor, actorRole } = actorFor(caller, 'mcp');
     const { id, ...changes } = args;
-    let query = supabase.from('policies').update(changes).eq('id', id);
+    let query = supabase.from('policies').update({ ...changes, ...authorshipForUpdate(caller, actor) }).eq('id', id);
     if (orgId) query = query.eq('organization_id', orgId);
     const { data, error } = await query.select().single();
-    if (error || !data) return { content: [{ type: 'text', text: 'Policy not found or not accessible' }] };
-    await logAudit('policy.updated', 'policy', data.id, 'human:chat', 'human', changes, orgId);
+    if (error || !data) return fail('Policy not found or not accessible');
+    await logAudit('policy.updated', 'policy', data.id, actor, actorRole, { ...changes, key_id: caller.keyId }, orgId);
     return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
   });
 
   server.registerTool('delete_policy', toolDefinitions.delete_policy, async ({ id }) => {
-    if (isDemo) return { content: [{ type: 'text', text: 'Demo key cannot delete policies. Use a tenant key.' }] };
-    let query = supabase.from('policies').update({ is_active: false }).eq('id', id);
+    if (!approver) return forbidden('delete_policy');
+    const { actor, actorRole } = actorFor(caller, 'mcp');
+    let query = supabase.from('policies').update({ is_active: false, ...authorshipForUpdate(caller, actor) }).eq('id', id);
     if (orgId) query = query.eq('organization_id', orgId);
     const { data, error } = await query.select().single();
-    if (error || !data) return { content: [{ type: 'text', text: 'Policy not found or not accessible' }] };
-    await logAudit('policy.deleted', 'policy', data.id, 'human:chat', 'human', {}, orgId);
+    if (error || !data) return fail('Policy not found or not accessible');
+    await logAudit('policy.deleted', 'policy', data.id, actor, actorRole, { key_id: caller.keyId }, orgId);
     return { content: [{ type: 'text', text: JSON.stringify({ deleted: data.id }) }], structuredContent: { deleted: data.id } };
   });
 
   server.registerTool('list_pending_actions', toolDefinitions.list_pending_actions, async ({ limit }) => {
+    if (!approver) return forbidden('list_pending_actions');
     const effectiveLimit = limit ?? 50;
     let query = supabase
       .from('action_requests')
@@ -192,14 +202,49 @@ function buildServer(req: Request): McpServer {
       .limit(effectiveLimit);
     if (orgId) query = query.eq('organization_id', orgId);
     const { data, error } = await query;
-    if (error) return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
+    if (error) return fail(`Error: ${error.message}`);
     return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: { actions: data ?? [], count: data?.length ?? 0 } };
   });
 
   return server;
 }
 
+/**
+ * HTTP-level role gate: a tools/call for an approver-only tool made with an agent or
+ * demo key is answered with HTTP 403 and a JSON-RPC error, before any handler runs.
+ * tools/list is NOT filtered: all ten tools stay listed (their descriptions say which
+ * key they need), so clients and directory scorers see the full surface.
+ */
+function forbiddenCalls(body: unknown): Array<{ id: unknown; tool: string }> {
+  const messages = Array.isArray(body) ? body : [body];
+  const out: Array<{ id: unknown; tool: string }> = [];
+  for (const m of messages) {
+    const msg = m as { method?: unknown; id?: unknown; params?: { name?: unknown } } | null;
+    if (msg && msg.method === 'tools/call' && typeof msg.params?.name === 'string' && APPROVER_TOOLS.has(msg.params.name)) {
+      out.push({ id: msg.id ?? null, tool: msg.params.name });
+    }
+  }
+  return out;
+}
+
 router.post('/', async (req: Request, res: Response) => {
+  const caller = callerOf(req);
+  if (!canApprove(caller)) {
+    const blocked = forbiddenCalls(req.body);
+    if (blocked.length > 0) {
+      const first = blocked[0];
+      res.status(403).json({
+        jsonrpc: '2.0',
+        id: first.id,
+        error: {
+          code: -32003,
+          message: `Forbidden: ${first.tool} — ${APPROVER_REQUIRED_MESSAGE}`,
+          data: { status: 403, tool: first.tool, requiredRole: 'approver', callerRole: caller.role },
+        },
+      });
+      return;
+    }
+  }
   const server = buildServer(req);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on('close', () => { transport.close(); server.close(); });

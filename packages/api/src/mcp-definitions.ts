@@ -68,6 +68,13 @@ const actionOutput = z.object({
   expires_at: optionalTimestamp('Timestamp after which a pending request expires, when applicable.'),
 }).describe('Tracked action request and its current governance state.');
 
+// Same fields as actionOutput, all optional, descriptions preserved (zod's .partial() drops them).
+const actionOutputDryRunTolerant = z.object(
+  Object.fromEntries(
+    Object.entries(actionOutput.shape).map(([key, schema]) => [key, (schema as z.ZodTypeAny).optional().describe((schema as z.ZodTypeAny).description ?? key)]),
+  ) as { [K in keyof typeof actionOutput.shape]: z.ZodOptional<(typeof actionOutput.shape)[K]> },
+);
+
 const policyOutput = z.object({
   id: requiredUuid('UUID of the policy.'),
   organization_id: nullableString('Owning tenant UUID; null for a global default policy.'),
@@ -90,6 +97,8 @@ const policyOutput = z.object({
   is_active: z.boolean().describe('Whether the policy currently participates in evaluation.'),
   created_at: requiredTimestamp('Timestamp when the policy was created.'),
   updated_at: requiredTimestamp('Timestamp when the policy was last updated.'),
+  created_by_role: optionalNullableString('Who authored the policy: approver, admin, seed, or legacy_unverified (pre-roles rows).'),
+  updated_by_role: optionalNullableString('Role of the last approver or admin who changed the policy, if any.'),
 }).describe('Policy visible to the caller.');
 
 const auditEntryOutput = z.object({
@@ -115,14 +124,17 @@ export const toolDefinitions = {
   },
   request_action: {
     title: 'Request a governed action',
-    description: 'Create an action_request after policy evaluation and store its decision; unlike check_policy, this persists evidence and can trigger human approval. Use when the action must proceed through governance, not for a dry run. Pending results require approve_action or reject_action; repeated calls create separate requests.',
+    description: 'Create an action_request after policy evaluation and store its decision; unlike check_policy, this persists evidence and can trigger human approval. Use when the action must proceed through governance, not for a dry run. Pending results wait for a human approver (Telegram or an approver key); repeated calls create separate requests.',
     inputSchema: actionShape,
-    outputSchema: actionOutput.extend({ decision: decisionOutput }).describe('Created action request with the evaluated decision.'),
+    outputSchema: actionOutputDryRunTolerant.extend({
+      decision: decisionOutput,
+      dry_run: z.boolean().optional().describe('True for the public demo key: the decision is evaluated but no action_request row is stored, so row fields such as id are omitted.'),
+    }).describe('Created action request with the evaluated decision; in dry-run only the echoed input and decision are present.'),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   approve_action: {
     title: 'Approve a pending action',
-    description: 'Approve one pending action_request in your tenant and record the chat decision in its audit trail. Use only for a pending UUID returned by request_action or list_pending_actions; use reject_action to deny it. Approved, rejected, or expired actions are not changed, and repeated approvals fail instead of creating another decision.',
+    description: 'Approve one pending action_request in your tenant and record the approver decision in its audit trail. Use only for a pending UUID returned by request_action or list_pending_actions; use reject_action to deny it. Approved, rejected, or expired actions are not changed, and repeated approvals fail instead of creating another decision. Requires an approver key; agent keys receive 403.',
     inputSchema: { id: requiredUuid('UUID of the pending action_request to approve.') },
     outputSchema: z.object({
       outcome: z.literal('APPROVED').describe('Confirmation that the pending action was approved.'),
@@ -136,7 +148,7 @@ export const toolDefinitions = {
   },
   reject_action: {
     title: 'Reject a pending action',
-    description: 'Reject one pending action_request in your tenant and record the chat decision in its audit trail. Use for a pending UUID returned by request_action or list_pending_actions; use approve_action to allow it. Approved, rejected, or expired actions are not changed, and repeated rejections fail instead of creating another decision.',
+    description: 'Reject one pending action_request in your tenant and record the approver decision in its audit trail. Use for a pending UUID returned by request_action or list_pending_actions; use approve_action to allow it. Approved, rejected, or expired actions are not changed, and repeated rejections fail instead of creating another decision. Requires an approver key; agent keys receive 403.',
     inputSchema: { id: requiredUuid('UUID of the pending action_request to reject.') },
     outputSchema: z.object({
       outcome: z.literal('REJECTED').describe('Confirmation that the pending action was rejected.'),
@@ -162,7 +174,7 @@ export const toolDefinitions = {
   },
   list_policies: {
     title: 'List active policies',
-    description: 'List active policies visible to your tenant plus global defaults, ordered by priority. Use to inspect current enforcement before check_policy or policy changes; use list_pending_actions for approval work. No policies or audit rows are changed and no audit entry is written.',
+    description: 'List active policies visible to your tenant plus global defaults, ordered by priority. Use to inspect current enforcement before check_policy or policy changes; use list_pending_actions for approval work. No policies or audit rows are changed and no audit entry is written. Requires an approver key; agent keys receive 403.',
     inputSchema: {},
     outputSchema: z.object({
       policies: z.array(policyOutput).describe('Active policies visible to the caller, ordered by priority.'),
@@ -172,14 +184,14 @@ export const toolDefinitions = {
   },
   add_policy: {
     title: 'Create a policy',
-    description: 'Create an active policy for your tenant and append policy.created to its audit log. Use for a new rule; use update_policy to change an existing UUID or delete_policy to disable it. Global policies require the admin key; duplicate names are allowed, so repeated calls create separate policies.',
+    description: 'Create an active policy for your tenant and append policy.created to its audit log. Use for a new rule; use update_policy to change an existing UUID or delete_policy to disable it. Global policies require the admin key; duplicate names are allowed, so repeated calls create separate policies. Requires an approver key; agent keys receive 403.',
     inputSchema: policyInputShape,
     outputSchema: policyOutput,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   update_policy: {
     title: 'Update a policy',
-    description: 'Update fields of one policy UUID owned by your tenant and append policy.updated to its audit log. Use to change a rule in place; use add_policy for a new rule or delete_policy to disable it. Unknown or cross-tenant UUIDs return 404, and repeating the same update is idempotent.',
+    description: 'Update fields of one policy UUID owned by your tenant and append policy.updated to its audit log. Use to change a rule in place; use add_policy for a new rule or delete_policy to disable it. Unknown or cross-tenant UUIDs return 404, and repeating the same update is idempotent. Requires an approver key; agent keys receive 403.',
     inputSchema: {
       id: requiredUuid('UUID of the policy to update.'),
       ...policyUpdateShape,
@@ -189,7 +201,7 @@ export const toolDefinitions = {
   },
   delete_policy: {
     title: 'Delete a policy',
-    description: 'Soft-delete one policy UUID by setting is_active=false and appending policy.deleted to its audit log. Use to retire a rule without erasing history; use update_policy to edit it or add_policy to replace it. Only your tenant\'s policy is affected; the row and audit evidence remain.',
+    description: 'Soft-delete one policy UUID by setting is_active=false and appending policy.deleted to its audit log. Use to retire a rule without erasing history; use update_policy to edit it or add_policy to replace it. Only your tenant\'s policy is affected; the row and audit evidence remain. Requires an approver key; agent keys receive 403.',
     inputSchema: { id: requiredUuid('UUID of the policy to disable.') },
     outputSchema: z.object({
       deleted: requiredUuid('UUID of the policy that was soft-deleted.'),
@@ -198,7 +210,7 @@ export const toolDefinitions = {
   },
   list_pending_actions: {
     title: 'List pending action requests',
-    description: 'List action_requests still awaiting a human decision, oldest first, for your tenant. Use to find UUIDs for approve_action or reject_action; use get_audit_trail for the decision history. Approved, rejected, and expired requests are excluded, and no audit entry is written.',
+    description: 'List action_requests still awaiting a human decision, oldest first, for your tenant. Use to find UUIDs for approve_action or reject_action; use get_audit_trail for the decision history. Approved, rejected, and expired requests are excluded, and no audit entry is written. Requires an approver key; agent keys receive 403.',
     inputSchema: {
       limit: z.number().int().min(1).max(100).optional().describe('Maximum pending actions to return, from 1 to 100; defaults to 50.'),
     },
