@@ -133,7 +133,7 @@ router.get('/', async (req: Request, res: Response) => {
 router.get('/purchase/:id', async (req: Request, res: Response) => {
   const orgId = (req as any).orgId ?? null;
   let query = supabase
-    .from('audit_log')
+    .from('audit_log_attributed')
     .select('*')
     .eq('entity_type', 'action_request')
     .eq('entity_id', req.params.id)
