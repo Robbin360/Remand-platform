@@ -112,6 +112,9 @@ const auditEntryOutput = z.object({
   ip_address: optionalNullableString('Source IP address recorded for the event, when available.'),
   organization_id: nullableString('Tenant UUID that owns the event; null for global events.'),
   created_at: requiredTimestamp('Timestamp when the event was recorded.'),
+  effective_actor_role: optionalNullableString('Actor role after append-only corrections; unverified when a later attribution.corrected event applies.'),
+  attribution_status: optionalNullableString('verified, unverified, or not_applicable, derived from append-only correction events.'),
+  attribution_correction_id: optionalNullableString('UUID of the attribution.corrected event that applies to this row, if any.'),
 }).describe('Append-only audit record.');
 
 export const toolDefinitions = {

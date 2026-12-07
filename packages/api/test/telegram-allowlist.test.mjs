@@ -69,5 +69,7 @@ test('allowlisted Telegram user approves; recorded as human with auth=telegram_a
   assert.equal(audit.actor, 'telegram_user_333');
   assert.equal(audit.actor_role, 'human');
   assert.equal(audit.metadata.auth, 'telegram_allowlist');
+  const view = (await app.db.query(`select attribution_status from audit_log_attributed where entity_id=$1 and event_type='action.decided'`, [pending.id])).rows[0];
+  assert.equal(view.attribution_status, 'verified');
   await app.db.query(`update organizations set telegram_chat_id = null where id = $1`, [t.orgId]);
 });

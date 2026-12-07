@@ -124,7 +124,7 @@ function buildServer(req: Request): McpServer {
 
   server.registerTool('get_audit_trail', toolDefinitions.get_audit_trail, async ({ limit }) => {
     const effectiveLimit = limit ?? 20;
-    let query = supabase.from('audit_log').select('*').order('created_at', { ascending: false }).limit(effectiveLimit);
+    let query = supabase.from('audit_log_attributed').select('*').order('created_at', { ascending: false }).limit(effectiveLimit);
     if (orgId) query = query.eq('organization_id', orgId);
     const { data, error } = await query;
     if (error) return fail(`Error: ${error.message}`);

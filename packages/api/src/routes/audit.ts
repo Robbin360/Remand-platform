@@ -108,7 +108,7 @@ router.get('/', async (req: Request, res: Response) => {
   const orgId = (req as any).orgId ?? null;
   const actor = (req as any).isAdmin ? 'admin:rest' : 'tenant:rest';
   let query = supabase
-    .from('audit_log')
+    .from('audit_log_attributed')
     .select('*')
     .order('created_at', { ascending: false })
     .limit(limit);
