@@ -60,7 +60,7 @@ function decisionText(status: string, decidedBy: string, row: any): string {
 async function auditRejection(
   organizationId: string | null,
   requestId: string,
-  reason: 'foreign_chat' | 'not_pending' | 'expired' | 'not_found' | 'invalid_callback',
+  reason: 'foreign_chat' | 'not_pending' | 'expired' | 'not_found' | 'invalid_callback' | 'not_allowlisted',
   actor: string,
   extra: Record<string, unknown> = {}
 ): Promise<void> {
@@ -69,7 +69,8 @@ async function auditRejection(
     'action_request',
     requestId,
     actor,
-    'human',
+    // A refused callback proves nothing about who pressed the button.
+    'unverified',
     { reason, ...extra },
     organizationId
   );
@@ -128,6 +129,25 @@ router.post('/', async (req: Request, res: Response) => {
   }
 
   const token = org.telegram_bot_token ?? globalToken;
+
+  // Approver allowlist: being a member of the bound chat is not enough. The Telegram
+  // user_id (set by Telegram, not by the agent) must be an active approver of this tenant.
+  const telegramUserId = Number(callback.from?.id);
+  const { data: approverRow } = Number.isSafeInteger(telegramUserId) && telegramUserId > 0
+    ? await supabase
+        .from('telegram_approvers')
+        .select('telegram_user_id')
+        .eq('organization_id', org.id)
+        .eq('telegram_user_id', telegramUserId)
+        .is('revoked_at', null)
+        .maybeSingle()
+    : { data: null };
+  if (!approverRow) {
+    console.error('Webhook rechazado: usuario de Telegram fuera del allowlist de aprobadores');
+    await answerCallback(callbackId, 'No estás autorizado para aprobar en esta organización', token);
+    await auditRejection(org.id, requestId, 'not_allowlisted', decidedBy, { telegram_user_id: callback.from?.id ?? null });
+    return;
+  }
 
   const { data: found, error: findError } = await supabase
     .from('action_requests')
@@ -194,6 +214,8 @@ router.post('/', async (req: Request, res: Response) => {
       status,
       action_type: row.action_type,
       target_resource: row.target_resource,
+      auth: 'telegram_allowlist',
+      telegram_user_id: telegramUserId,
     },
     org.id
   );
