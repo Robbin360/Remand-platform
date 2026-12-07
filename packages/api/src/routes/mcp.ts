@@ -9,6 +9,7 @@ import { APP_VERSION } from '../lib/version.js';
 import { toolDefinitions } from '../mcp-definitions.js';
 import { APPROVER_REQUIRED_MESSAGE, APPROVER_TOOLS, actorFor, callerOf, canApprove, type Caller } from '../lib/auth.js';
 import { authorshipForInsert, authorshipForUpdate } from '../services/policy-authorship.js';
+import { notifyHuman } from '../services/notify.js';
 
 const router = Router();
 
@@ -76,7 +77,12 @@ function buildServer(req: Request): McpServer {
       .select()
       .single();
     if (error) return fail(`Error: ${error.message}`);
-    await logAudit('action.created', 'action_request', row.id, args.agent_id, 'agent', { ...args, decision, key_id: caller.keyId }, orgId);
+    // Out-of-band human path: pending actions created over MCP are pushed to the tenant's
+    // Telegram chat exactly like the REST path (before: only /v1/purchases/request notified).
+    const notification = decision.status === 'pending' ? await notifyHuman(row) : undefined;
+    await logAudit('action.created', 'action_request', row.id, args.agent_id, 'agent', {
+      ...args, decision, key_id: caller.keyId, ...(notification ? { notification } : {}),
+    }, orgId);
     return { content: [{ type: 'text', text: JSON.stringify({ ...row, decision }) }], structuredContent: { ...row, decision } };
   });
 

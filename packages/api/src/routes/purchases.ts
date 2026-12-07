@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { supabase } from '../lib/supabase.js';
 import { evaluatePolicy } from '../services/policy-engine.js';
 import { logAudit } from '../services/audit.js';
+import { notifyHuman } from '../services/notify.js';
 
 const router = Router();
 
@@ -74,63 +75,5 @@ router.post('/request', async (req: Request, res: Response) => {
 
   res.json({ ...row, decision });
 });
-
-async function notifyHuman(row: any): Promise<'sent' | 'unconfigured' | 'failed'> {
-  if (!row.organization_id) return 'unconfigured';
-
-  const { data: org, error } = await supabase
-    .from('organizations')
-    .select('telegram_chat_id, telegram_bot_token')
-    .eq('id', row.organization_id)
-    .maybeSingle();
-
-  if (error) {
-    console.error('Telegram org config error:', error);
-    return 'failed';
-  }
-
-  const token = org?.telegram_bot_token;
-  const chatId = org?.telegram_chat_id;
-  // Sin fallback a un chat compartido: cada tenant usa su propia configuración.
-  if (!token || !chatId) return 'unconfigured';
-
-  const text =
-    `🛡️ *Reins — Acción requiere aprobación*\n\n` +
-    `*Agente:* ${row.agent_id}\n` +
-    `*Acción:* ${row.action_type}\n` +
-    `*Recurso:* ${row.target_resource}\n` +
-    `*Sensibilidad:* ${row.sensitivity_level}\n` +
-    `*Entorno:* ${row.environment}\n` +
-    `*Motivo:* ${row.reason ?? '—'}\n\n` +
-    `_Política:_ ${row.decision_reason}`;
-
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        parse_mode: 'Markdown',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: '✅ Aprobar', callback_data: `approve:${row.id}` },
-              { text: '❌ Rechazar', callback_data: `reject:${row.id}` },
-            ],
-          ],
-        },
-      }),
-    });
-    if (!response.ok) {
-      console.error('Telegram notify error:', response.status);
-      return 'failed';
-    }
-    return 'sent';
-  } catch (err) {
-    console.error('Telegram notify error:', err);
-    return 'failed';
-  }
-}
 
 export { router as purchasesRouter };
