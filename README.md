@@ -42,10 +42,10 @@ explicitly submits them to Reins. Other MCP servers are out of band.
 ### 1. Database (Supabase)
 
 1. Create a project at [supabase.com](https://supabase.com)
-2. Open the SQL Editor and run the entire `schema.sql` from this repo
+2. Open the SQL Editor and run the entire `schema.sql` from this repo, then every file in `migrations/` in order (`002_agent_approver_roles.sql`, `003_attribution_correction.sql`)
 3. Grab your project URL and service key (Settings → API)
 
-> `schema.sql` is idempotent: it does not drop tables or delete existing data, and it can be run again safely.
+> `schema.sql` and the migrations are idempotent: they do not drop tables or delete existing data, and they can be run again safely. **Upgrading from 0.5.0:** migration 002 turns every existing tenant key into an *agent* key (it can no longer approve or edit policies). Mint an approver key (below) before you deploy.
 
 ### 2. Telegram bot (for human approvals)
 
@@ -70,10 +70,9 @@ Set these environment variables:
 |---|---|---|
 | `SUPABASE_URL` | ✅ | Your Supabase project URL |
 | `SUPABASE_SERVICE_KEY` | ✅ | Supabase service key (bypasses RLS) |
-| `REINS_API_KEY` | ✅ | Admin key — full access (create actions, approve, audit) |
+| `REINS_API_KEY` | ✅ | Operator admin key — provisions tenants and keys. Never give it to an agent. |
 | `REINS_DEMO_KEY` | optional | Public demo key — dry-run only, no side effects |
 | `TELEGRAM_BOT_TOKEN` | for approvals | Bot token from BotFather |
-| `TELEGRAM_CHAT_ID` | for approvals | Chat that receives approval requests |
 | `TELEGRAM_WEBHOOK_SECRET` | for approvals | Secret to validate Telegram webhook calls (fail-closed) |
 | `PORT` | optional | Default 3001 |
 | `REINS_AUDIT_SIGNING_PRIVATE_KEY` | for hook ingest | Ed25519 private key used to sign local-WAL checkpoints (never exposed by the API) |
@@ -97,9 +96,34 @@ curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" \
 
 The API rejects any webhook call that doesn't carry the matching secret (fail-closed).
 
+Then bind the chat to the tenant and allowlist the people who may approve. Being in the chat is not enough: only allowlisted Telegram `user_id`s can press Approve/Reject.
+
+```sql
+-- once per tenant (the bot token can also stay in TELEGRAM_BOT_TOKEN)
+update organizations set telegram_chat_id = '<CHAT_ID>' where slug = '<tenant-slug>';
+```
+
+```bash
+# allowlist an approver (admin key, or that tenant's approver key)
+curl -X POST https://YOUR-API/v1/orgs/<ORG_ID>/telegram-approvers \
+  -H "Authorization: Bearer <ADMIN_OR_APPROVER_KEY>" -H "Content-Type: application/json" \
+  -d '{"telegram_user_id": 123456789, "label": "alice"}'
+```
+
+### Tenant keys and roles
+
+`POST /v1/orgs` (admin) returns two keys, each shown once:
+
+| Key | Role | Can call | Put it in |
+|---|---|---|---|
+| `api_key` (`reins_live_…`) | **agent** | `check_policy`, `request_action`, `get_audit_trail`, REST evaluate/request, audit ingest | the agent's MCP config |
+| `approver_key` (`reins_appr_…`) | **approver** | everything above **plus** `approve_action`, `reject_action`, `list_pending_actions`, `list_policies`, `add_policy`, `update_policy`, `delete_policy`, `/v1/policies` | the human approver's own tooling — **never** the agent's environment |
+
+An agent key calling an approver tool gets **HTTP 403** (JSON-RPC error `-32003`). All ten tools stay listed in `tools/list`; their descriptions say which key they need. Mint or revoke keys with `POST /v1/orgs/:id/keys {"role":"agent"|"approver"}` and `DELETE /v1/orgs/:id/keys/:keyId` (admin).
+
 ### 5. Point your MCP client at Reins
 
-In your MCP config (Claude Desktop, Cursor, Windsurf), use your own URL and admin (or tenant) key:
+In the agent's MCP config (Claude Desktop, Cursor, Windsurf), use your own URL and the tenant's **agent** key (never the admin or approver key):
 
 ```json
 {
@@ -109,7 +133,7 @@ In your MCP config (Claude Desktop, Cursor, Windsurf), use your own URL and admi
       "args": ["-y", "github:Robbin360/reins-mcp"],
       "env": {
         "REINS_API_URL": "https://YOUR-API",
-        "REINS_API_KEY": "<YOUR_REINS_API_KEY>"
+        "REINS_API_KEY": "<TENANT_AGENT_KEY>"
       }
     }
   }
@@ -120,7 +144,9 @@ In your MCP config (Claude Desktop, Cursor, Windsurf), use your own URL and admi
 
 - **Contextual policies** — same action, different context, different decision (sensitivity, environment, time-of-day, and related fields)
 - **Tenant isolation** — enforced in the application layer by scoping every query to the authenticated organization. The API uses the Supabase service key, which bypasses RLS; RLS is not used as the isolation boundary.
-- **Human-in-the-loop** — high-risk actions submitted to Reins can pause and route to Telegram with approve/reject buttons
+- **Out-of-band human-in-the-loop** — high-risk actions submitted to Reins pause as `pending`. They can only be decided out of band: by an allowlisted Telegram user (recorded as `actor_role='human'`, `auth='telegram_allowlist'`) or with an approver key (recorded as `actor_role='approver'`, because a key proves who held it, not that a person pressed the button). The agent's own key cannot see the queue, approve, reject, or change policies.
+- **Policy authorship** — every tenant policy records `created_by_role`/`updated_by_role` (`approver`, `admin`, `seed`; rows from before roles are `legacy_unverified`). The database refuses a tenant policy without authorship. Legacy rows can still tighten enforcement but can never auto-approve, and only approver/admin/seed rows are eligible for any signed policy snapshot.
+- **Attribution corrections** — before role-scoped keys (migration 002), decisions made with the shared tenant key were logged as `human`. Migration 003 appends an `attribution.corrected` event for each of them (the original rows are untouched); `get_audit_trail` and `GET /v1/audit` read `audit_log_attributed`, which shows them as `unverified`.
 - **Append-only audit log** — Postgres triggers reject UPDATE/DELETE/TRUNCATE on `audit_log`; even the application can't erase it. Only the DB owner can disable the triggers.
 - **Webhook authentication** — Telegram callbacks are validated against a shared secret (fail-closed)
 - **Demo isolation** — the optional demo key runs in dry-run mode: evaluates policies, creates no rows, sends no notifications

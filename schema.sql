@@ -3,6 +3,8 @@
 -- =====================================================
 -- Instrucciones: pegá todo este archivo en Supabase → SQL Editor
 -- y ejecutalo. Es idempotente: no borra tablas ni datos existentes.
+-- Después ejecutá, en orden, cada archivo de migrations/ (002 roles agent/approver,
+-- 003 corrección append-only de atribución). También son idempotentes.
 -- =====================================================
 
 -- Extensiones
