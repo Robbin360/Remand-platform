@@ -43,6 +43,11 @@ test('003 appends one correction per unverified human row, is idempotent, and ne
 
   // The view gives the corrected reading.
   const view = (await db.query(`select actor, effective_actor_role, attribution_status from audit_log_attributed where event_type='action.decided' order by actor`)).rows;
+  const viewSecurity = (await db.query(`select reloptions from pg_class where oid = 'public.audit_log_attributed'::regclass and relkind = 'v'`)).rows[0];
+  assert.ok(
+    JSON.stringify(viewSecurity?.reloptions ?? '').includes('security_invoker=true'),
+    `audit_log_attributed must keep security_invoker=true, got ${JSON.stringify(viewSecurity)}`
+  );
   const byActor = Object.fromEntries(view.map((v) => [v.actor, v]));
   assert.equal(byActor['human:chat'].attribution_status, 'unverified');
   assert.equal(byActor['human:chat'].effective_actor_role, 'unverified');

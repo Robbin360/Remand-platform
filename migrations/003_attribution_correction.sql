@@ -67,3 +67,14 @@ left join lateral (
   where c.event_type = 'attribution.corrected' and c.entity_type = 'audit_log' and c.entity_id = a.id
   order by c.created_at limit 1
 ) c on true;
+
+-- create or replace view resets view options, so restore the hardening explicitly.
+alter view public.audit_log_attributed set (security_invoker = true);
+do $$ begin
+  if exists (select 1 from pg_roles where rolname='anon') then
+    execute 'revoke all on public.audit_log_attributed from anon';
+  end if;
+  if exists (select 1 from pg_roles where rolname='authenticated') then
+    execute 'revoke all on public.audit_log_attributed from authenticated';
+  end if;
+end $$;
