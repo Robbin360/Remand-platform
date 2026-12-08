@@ -125,7 +125,8 @@ router.post('/ingest', async (req: Request, res: Response) => {
         .from('hook_installations')
         .update({ last_sequence: entry.seq, last_hash: entry.hash, updated_at: new Date().toISOString() })
         .eq('organization_id', organizationId)
-        .eq('installation_id', entry.installationId);
+        .eq('installation_id', entry.installationId)
+        .lt('last_sequence', entry.seq);
       if (advance.error) {
         res.status(500).json({ error: advance.error.message, acceptedSeq });
         return;
@@ -176,7 +177,8 @@ router.post('/ingest', async (req: Request, res: Response) => {
       .from('hook_installations')
       .update({ last_sequence: entry.seq, last_hash: entry.hash, updated_at: new Date().toISOString() })
       .eq('organization_id', organizationId)
-      .eq('installation_id', entry.installationId);
+      .eq('installation_id', entry.installationId)
+      .lt('last_sequence', entry.seq);
     if (advance.error) {
       res.status(500).json({ error: advance.error.message, acceptedSeq });
       return;

@@ -56,6 +56,11 @@ class Query {
     this.filters.push(`${colExpr(col).sql} IS NULL`); return this;
   }
   in(col, vals) { this.filters.push(`${colExpr(col).sql} = ANY(${this.p(vals)})`); return this; }
+  lt(col, val) {
+    const c = colExpr(col);
+    this.filters.push(`${c.sql} < ${this.p(c.text ? String(val) : val)}`);
+    return this;
+  }
   or(expr) {
     const parts = expr.split(',').map((term) => {
       const [col, op, ...rest] = term.split('.');

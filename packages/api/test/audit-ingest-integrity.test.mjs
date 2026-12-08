@@ -150,6 +150,33 @@ test('a sequence below the last signed sequence is rejected as rollback', async 
   assert.match(response.body.error, /rollback detected/);
 });
 
+test('a concurrent lower replay after accepted seq 5 never lowers last_sequence', async () => {
+  const { tenant, installationId, installationToken } = await seedInstallation();
+  const first = makeEntry(installationId, 1, 'GENESIS');
+  const second = makeEntry(installationId, 2, first.hash);
+  const third = makeEntry(installationId, 3, second.hash);
+  const fourth = makeEntry(installationId, 4, third.hash);
+  const fifth = makeEntry(installationId, 5, fourth.hash);
+  assert.equal((await ingest(app.base, tenant.agentKey, [first, second, third, fourth, fifth], installationToken)).status, 200);
+
+  const replayThird = makeEntry(installationId, 3, second.hash);
+  const replayResponse = await ingest(app.base, tenant.agentKey, [replayThird], installationToken);
+  assert.equal(replayResponse.status, 409);
+  assert.match(replayResponse.body.error, /rollback detected/);
+
+  const stateAfterReplay = (await app.db.query(
+    `select last_sequence, last_hash from hook_installations where organization_id=$1 and installation_id=$2`,
+    [tenant.orgId, installationId],
+  )).rows[0];
+  assert.equal(stateAfterReplay.last_sequence, 5);
+  assert.equal(stateAfterReplay.last_hash, fifth.hash);
+
+  const sixth = makeEntry(installationId, 6, fifth.hash);
+  const nextResponse = await ingest(app.base, tenant.agentKey, [sixth], installationToken);
+  assert.equal(nextResponse.status, 200, JSON.stringify(nextResponse.body));
+  assert.equal(nextResponse.body.acceptedSeq, 6);
+});
+
 test('an ALLOW without policy provenance is accepted but annotated as policy-mismatch', async () => {
   const { tenant, installationId, installationToken } = await seedInstallation();
   const entry = makeEntry(installationId, 1, 'GENESIS', { policyHash: undefined });

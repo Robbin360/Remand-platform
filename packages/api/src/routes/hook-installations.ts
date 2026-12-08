@@ -6,6 +6,11 @@ import { hashKey } from '../lib/keys.js';
 import { callerOf } from '../lib/auth.js';
 import { logAudit } from '../services/audit.js';
 
+const IdSchema = z.object({
+  orgId: z.string().uuid(),
+  installationId: z.string().uuid(),
+});
+
 const router = Router();
 
 /**
@@ -43,7 +48,7 @@ router.post('/', async (req: Request, res: Response) => {
 
   const { data: existing } = await supabase
     .from('hook_installations')
-    .select('id, revoked_at')
+    .select('organization_id, installation_id, revoked_at')
     .eq('organization_id', organizationId)
     .eq('installation_id', installationId)
     .maybeSingle();
@@ -80,6 +85,126 @@ router.post('/', async (req: Request, res: Response) => {
     installationToken: rawToken,
     warning: 'Store this token now. It is shown once and cannot be recovered (only its hash is stored).',
   });
+});
+
+function canManageInstallation(caller: ReturnType<typeof callerOf>, organizationId: string): boolean {
+  return caller.role === 'admin' || (caller.role === 'approver' && caller.orgId === organizationId);
+}
+
+/**
+ * Rotate an installation token. The old token stops working because the stored
+ * hash is replaced; the new raw token is returned exactly once.
+ */
+router.post('/:orgId/:installationId/rotate', async (req: Request, res: Response) => {
+  const caller = callerOf(req);
+  const parsed = IdSchema.safeParse({ orgId: req.params.orgId, installationId: req.params.installationId });
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid organization or installation id' });
+    return;
+  }
+  if (!canManageInstallation(caller, parsed.data.orgId)) {
+    res.status(403).json({ error: 'Requires the admin key or an approver key of this organization; agent keys receive 403.' });
+    return;
+  }
+
+  const organizationId = parsed.data.orgId;
+  const installationId = parsed.data.installationId;
+  const { data: installation } = await supabase
+    .from('hook_installations')
+    .select('organization_id, installation_id, revoked_at')
+    .eq('organization_id', organizationId)
+    .eq('installation_id', installationId)
+    .maybeSingle();
+
+  if (!installation) {
+    res.status(404).json({ error: 'Installation not found' });
+    return;
+  }
+  if (installation.revoked_at) {
+    res.status(409).json({ error: 'Installation is revoked; register a new installation instead' });
+    return;
+  }
+
+  const rawToken = `reins_inst_${randomBytes(32).toString('base64url')}`;
+  const { error } = await supabase
+    .from('hook_installations')
+    .update({ token_hash: hashKey(rawToken), updated_at: new Date().toISOString() })
+    .eq('organization_id', organizationId)
+    .eq('installation_id', installationId);
+
+  if (error) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+
+  await logAudit(
+    'hook_installation.rotated',
+    'hook_installation',
+    null,
+    caller.role === 'admin' ? 'admin:rest' : `approver_key:${caller.keyId}`,
+    caller.role,
+    { installation_id: installationId },
+    organizationId
+  );
+
+  res.status(201).json({
+    installationId,
+    installationToken: rawToken,
+    warning: 'Store this token now. It is shown once and cannot be recovered (only its hash is stored).',
+  });
+});
+
+/** Soft-delete an installation: no token can pass ingest once revoked_at is set. */
+router.delete('/:orgId/:installationId/revoke', async (req: Request, res: Response) => {
+  const caller = callerOf(req);
+  const parsed = IdSchema.safeParse({ orgId: req.params.orgId, installationId: req.params.installationId });
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid organization or installation id' });
+    return;
+  }
+  if (!canManageInstallation(caller, parsed.data.orgId)) {
+    res.status(403).json({ error: 'Requires the admin key or an approver key of this organization; agent keys receive 403.' });
+    return;
+  }
+
+  const organizationId = parsed.data.orgId;
+  const installationId = parsed.data.installationId;
+  const { data: installation } = await supabase
+    .from('hook_installations')
+    .select('organization_id, installation_id, revoked_at')
+    .eq('organization_id', organizationId)
+    .eq('installation_id', installationId)
+    .maybeSingle();
+
+  if (!installation) {
+    res.status(404).json({ error: 'Installation not found' });
+    return;
+  }
+
+  const revokedAt = installation.revoked_at ?? new Date().toISOString();
+  const { error } = await supabase
+    .from('hook_installations')
+    .update({ revoked_at: revokedAt, updated_at: new Date().toISOString() })
+    .eq('organization_id', organizationId)
+    .eq('installation_id', installationId)
+    .is('revoked_at', null);
+
+  if (error) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+
+  await logAudit(
+    'hook_installation.revoked',
+    'hook_installation',
+    null,
+    caller.role === 'admin' ? 'admin:rest' : `approver_key:${caller.keyId}`,
+    caller.role,
+    { installation_id: installationId },
+    organizationId
+  );
+
+  res.json({ revoked: installationId, revokedAt });
 });
 
 export { router as hookInstallationsRouter };
