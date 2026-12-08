@@ -151,6 +151,23 @@ create index if not exists idx_audit_entity on audit_log(entity_type, entity_id)
 create index if not exists idx_audit_created on audit_log(created_at desc);
 create index if not exists idx_audit_org on audit_log(organization_id);
 
+-- 5b. HOOK INSTALLATIONS (ingest identity and per-installation integrity state)
+create table if not exists hook_installations (
+  organization_id uuid not null references organizations(id) on delete cascade,
+  installation_id uuid not null,
+  token_hash text not null unique,
+  label text,
+  created_at timestamptz not null default now(),
+  revoked_at timestamptz,
+  last_sequence bigint not null default 0 check (last_sequence >= 0),
+  last_hash text,
+  updated_at timestamptz,
+  primary key (organization_id, installation_id)
+);
+
+create index if not exists idx_hook_installations_org on hook_installations(organization_id);
+create index if not exists idx_hook_installations_active on hook_installations(revoked_at);
+
 -- Deduplicación idempotente del WAL local por tenant + instalación + secuencia.
 -- Los timestamps históricos viven en metadata->>'ts' y no restringen el ingest.
 create unique index if not exists idx_audit_hook_installation_seq

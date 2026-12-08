@@ -1,9 +1,22 @@
 import { Router, Request, Response } from 'express';
+import { createHash } from 'node:crypto';
 import { supabase } from '../lib/supabase.js';
 import { logAudit } from '../services/audit.js';
-import { signCheckpoint, validateIngestEntries, type HookAuditEntry } from '../services/checkpoint.js';
+import { hashesEqual } from '../lib/keys.js';
+import {
+  HOOK_GENESIS_HASH,
+  policyMismatchForEntry,
+  signCheckpoint,
+  validateIngestBatch,
+  validateIngestEntries,
+  type HookAuditEntry,
+} from '../services/checkpoint.js';
 
 const router = Router();
+
+function firstHeaderValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
 
 router.post('/ingest', async (req: Request, res: Response) => {
   const privateKey = process.env.REINS_AUDIT_SIGNING_PRIVATE_KEY;
@@ -23,10 +36,67 @@ router.post('/ingest', async (req: Request, res: Response) => {
   }
 
   const organizationId = (req as any).orgId as string;
+  const installationToken = firstHeaderValue(req.headers['x-reins-installation-token']);
+  if (!installationToken) {
+    res.status(403).json({ error: 'audit ingest requires a hook installation token' });
+    return;
+  }
+
+  const installationId = entries[0].installationId;
+  const installationLookup = await supabase
+    .from('hook_installations')
+    .select('organization_id, installation_id, token_hash, revoked_at, last_sequence, last_hash')
+    .eq('organization_id', organizationId)
+    .eq('installation_id', installationId)
+    .maybeSingle();
+
+  if (installationLookup.error) {
+    res.status(500).json({ error: installationLookup.error.message });
+    return;
+  }
+
+  const installation = installationLookup.data as {
+    token_hash?: string;
+    revoked_at?: string | null;
+    last_sequence?: number | string | null;
+    last_hash?: string | null;
+  } | null;
+  const tokenHash = createHash('sha256').update(installationToken).digest('hex');
+  if (!installation || installation.revoked_at || !hashesEqual(tokenHash, installation.token_hash)) {
+    res.status(403).json({ error: 'invalid hook installation token' });
+    return;
+  }
+
+  const lastSeq = Number(installation.last_sequence ?? 0);
+  const state = {
+    lastSeq: Number.isSafeInteger(lastSeq) && lastSeq > 0 ? lastSeq : 0,
+    lastHash: lastSeq > 0 && installation.last_hash ? installation.last_hash : HOOK_GENESIS_HASH,
+  };
+  const batchValidation = validateIngestBatch(entries, state);
+  if (!batchValidation.ok) {
+    res.status(409).json({ error: batchValidation.error, acceptedSeq: state.lastSeq });
+    return;
+  }
+
   let acceptedSeq = 0;
   let acknowledged: HookAuditEntry | null = null;
+  const policyMismatches: Array<{ seq: number; mismatch: string }> = [];
+  let expectedSeq = state.lastSeq;
+  let previousHash = state.lastHash;
 
   for (const entry of entries) {
+    if (entry.seq < expectedSeq) {
+      res.status(409).json({ error: `rollback detected: last sequence ${expectedSeq}, received ${entry.seq}`, acceptedSeq });
+      return;
+    }
+
+    if (entry.seq === expectedSeq && entry.hash === previousHash) {
+      // Idempotent replay of the exact already-acknowledged head.
+      acceptedSeq = entry.seq;
+      acknowledged = entry;
+      continue;
+    }
+
     const lookup = await supabase
       .from('audit_log')
       .select('id,metadata')
@@ -47,9 +117,19 @@ router.post('/ingest', async (req: Request, res: Response) => {
         res.status(409).json({ error: `installationId+seq ${entry.seq} already exists with a different hash`, acceptedSeq });
         return;
       }
-      // Idempotent replay of an already acknowledged record.
       acceptedSeq = entry.seq;
       acknowledged = entry;
+      expectedSeq = entry.seq;
+      previousHash = entry.hash;
+      const advance = await supabase
+        .from('hook_installations')
+        .update({ last_sequence: entry.seq, last_hash: entry.hash, updated_at: new Date().toISOString() })
+        .eq('organization_id', organizationId)
+        .eq('installation_id', entry.installationId);
+      if (advance.error) {
+        res.status(500).json({ error: advance.error.message, acceptedSeq });
+        return;
+      }
       continue;
     }
 
@@ -84,21 +164,53 @@ router.post('/ingest', async (req: Request, res: Response) => {
         }
         acceptedSeq = entry.seq;
         acknowledged = entry;
+        expectedSeq = entry.seq;
+        previousHash = entry.hash;
         continue;
       }
       res.status(500).json({ error: insert.error.message, acceptedSeq });
       return;
     }
+
+    const advance = await supabase
+      .from('hook_installations')
+      .update({ last_sequence: entry.seq, last_hash: entry.hash, updated_at: new Date().toISOString() })
+      .eq('organization_id', organizationId)
+      .eq('installation_id', entry.installationId);
+    if (advance.error) {
+      res.status(500).json({ error: advance.error.message, acceptedSeq });
+      return;
+    }
+
     acceptedSeq = entry.seq;
     acknowledged = entry;
+    expectedSeq = entry.seq;
+    previousHash = entry.hash;
+
+    const mismatch = policyMismatchForEntry(entry);
+    if (mismatch) policyMismatches.push({ seq: entry.seq, mismatch });
   }
 
   if (!acknowledged) {
     res.status(500).json({ error: 'no entry was acknowledged', acceptedSeq });
     return;
   }
+
+  for (const mismatch of policyMismatches) {
+    await logAudit(
+      'hook.ingest.policy-mismatch',
+      'hook_installation',
+      null,
+      'reins-ingest',
+      'system',
+      { installationId, seq: mismatch.seq, mismatch: mismatch.mismatch },
+      organizationId
+    );
+  }
+
   res.json({
     acceptedSeq,
+    policyMismatches,
     checkpoint: signCheckpoint(acknowledged, privateKey, keyId),
   });
 });

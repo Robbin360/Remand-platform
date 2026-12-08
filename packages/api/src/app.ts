@@ -8,6 +8,7 @@ import { auditRouter } from './routes/audit.js';
 import { budgetRouter } from './routes/budget.js';
 import { mcpRouter } from './routes/mcp.js';
 import { orgsRouter } from './routes/orgs.js';
+import { hookInstallationsRouter } from './routes/hook-installations.js';
 import { keysEqual } from './lib/keys.js';
 import { resolveTenantKey } from './lib/auth.js';
 import { APP_VERSION } from './lib/version.js';
@@ -91,6 +92,7 @@ export function createApp() {
   app.use('/v1/audit', auditRouter);
   app.use('/v1/budget', budgetRouter);
   app.use('/v1/orgs', orgsRouter);
+  app.use('/v1/hook-installations', hookInstallationsRouter);
   app.use('/webhook/telegram', telegramWebhookRouter);
   app.use('/mcp', mcpRouter);
 

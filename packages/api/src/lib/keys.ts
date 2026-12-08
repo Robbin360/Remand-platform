@@ -13,3 +13,12 @@ export function keysEqual(provided: string | undefined, expected: string | undef
     Buffer.from(hashKey(expected), 'hex')
   );
 }
+
+export function hashesEqual(providedHash: string | undefined, expectedHash: string | undefined): boolean {
+  if (!providedHash || !expectedHash) return false;
+  try {
+    return timingSafeEqual(Buffer.from(providedHash, 'hex'), Buffer.from(expectedHash, 'hex'));
+  } catch {
+    return false;
+  }
+}

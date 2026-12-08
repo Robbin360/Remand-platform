@@ -1,4 +1,4 @@
-import { createPrivateKey, sign } from 'node:crypto';
+import { createHash, createPrivateKey, sign } from 'node:crypto';
 
 function sortValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortValue);
@@ -23,7 +23,14 @@ export interface HookAuditEntry {
   installationId: string;
   seq: number;
   hash: string;
+  prevHash?: string;
   ts: string;
+  event?: string;
+  effect?: string;
+  emittedEffect?: string;
+  policyHash?: string;
+  policyVersion?: string;
+  policySource?: string;
   [key: string]: unknown;
 }
 
@@ -35,6 +42,81 @@ export interface AuditCheckpoint {
   issuedAt: string;
   keyId: string;
   signature: string;
+}
+
+export const HOOK_GENESIS_HASH = 'GENESIS';
+
+export interface InstallationChainState {
+  lastSeq: number;
+  lastHash: string;
+}
+
+/** Recompute the same hash the local hook writes for one WAL record. */
+export function expectedAuditRecordHash(entry: HookAuditEntry): string {
+  const body: Record<string, unknown> = { ...entry };
+  delete body.hash;
+  return `sha256:${createHash('sha256').update(`${entry.prevHash}\n${canonicalJson(body)}`).digest('hex')}`;
+}
+
+/**
+ * Validate sequence continuity and hash chaining against the last state the
+ * server has already accepted for this installation. Replaying the exact
+ * already-acknowledged head is idempotent; lower sequences are rollback and
+ * future non-contiguous sequences are gaps.
+ */
+export function validateIngestBatch(entries: HookAuditEntry[], state: InstallationChainState): { ok: true } | { ok: false; error: string } {
+  if (entries.length === 0) return { ok: false, error: 'entries must contain between 1 and 100 records' };
+  let previousSeq = state.lastSeq;
+  let previousHash = state.lastHash;
+
+  for (const entry of entries) {
+    if (entry.seq < previousSeq) {
+      return { ok: false, error: `rollback detected: installation ${entry.installationId} last sequence ${previousSeq}, received ${entry.seq}` };
+    }
+    if (entry.seq === previousSeq) {
+      // Idempotent replay of the exact previously acknowledged head.
+      if (entry.hash !== previousHash) {
+        return { ok: false, error: `chain mismatch: sequence ${entry.seq} was already acknowledged with a different hash` };
+      }
+      continue;
+    }
+    if (entry.seq !== previousSeq + 1) {
+      return { ok: false, error: `gap detected: expected ${previousSeq + 1}, got ${entry.seq}` };
+    }
+    if (typeof entry.prevHash !== 'string' || entry.prevHash === '') {
+      return { ok: false, error: `chain mismatch: sequence ${entry.seq} is missing prevHash` };
+    }
+    if (entry.prevHash !== previousHash) {
+      return { ok: false, error: `chain mismatch: sequence ${entry.seq} prevHash does not match sequence ${previousSeq}` };
+    }
+    const expectedHash = expectedAuditRecordHash(entry);
+    if (entry.hash !== expectedHash) {
+      return { ok: false, error: `chain mismatch: sequence ${entry.seq} hash does not match prevHash and record body` };
+    }
+    previousSeq = entry.seq;
+    previousHash = entry.hash;
+  }
+  return { ok: true };
+}
+
+/**
+ * Best-effort policy coherence for local hook decisions. The server cannot
+ * reconstruct the exact local command envelope from the WAL entry, so this is
+ * not a policy oracle: it flags obviously incoherent ALLOW metadata without
+ * rejecting the ingest.
+ */
+export function policyMismatchForEntry(entry: HookAuditEntry): string | null {
+  if (entry.event !== 'decision') return null;
+  const effect = entry.emittedEffect ?? entry.effect;
+  if (effect !== 'allow' && effect !== 'deny' && effect !== 'ask') {
+    return `invalid-effect:${String(effect ?? 'missing')}`;
+  }
+  if (effect === 'allow') {
+    if (typeof entry.policyHash !== 'string' || entry.policyHash.trim() === '') return 'allow-without-policy-hash';
+    if (typeof entry.policyVersion !== 'string' || entry.policyVersion.trim() === '') return 'allow-without-policy-version';
+    if (typeof entry.policySource !== 'string' || entry.policySource.trim() === '') return 'allow-without-policy-source';
+  }
+  return null;
 }
 
 export function validateIngestEntries(raw: unknown): { entries: HookAuditEntry[]; error?: string } {
