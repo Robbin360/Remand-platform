@@ -19,6 +19,36 @@ async function answerCallback(callbackId: string, text: string, token?: string |
   }
 }
 
+/**
+ * Removes the inline keyboard after a decision. Telegram keeps the buttons clickable
+ * unless the reply markup is removed, which previously allowed repeated presses.
+ * A failure here must not affect the already persisted approval/rejection.
+ */
+async function removeInlineButtons(
+  token: string | null | undefined,
+  chatId: string | number,
+  messageId: string | number
+): Promise<void> {
+  const botToken = token ?? process.env.TELEGRAM_BOT_TOKEN;
+  if (!botToken) return;
+  try {
+    const url = new URL(`https://api.telegram.org/bot${botToken}/editMessageReplyMarkup`);
+    await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: messageId,
+        reply_markup: null,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (error) {
+    // Approval is already committed at this point: log and continue.
+    console.error('Telegram editMessageReplyMarkup failed:', error);
+  }
+}
+
 async function editDecisionMessage(
   token: string | null | undefined,
   chatId: string | number,
@@ -202,6 +232,7 @@ router.post('/', async (req: Request, res: Response) => {
   }
 
   await answerCallback(callbackId, status === 'approved' ? 'Acción aprobada' : 'Acción rechazada', token);
+  if (messageId) await removeInlineButtons(token, chatId, messageId);
   if (messageId) await editDecisionMessage(token, chatId, messageId, decisionText(status, decidedBy, row));
 
   await logAudit(

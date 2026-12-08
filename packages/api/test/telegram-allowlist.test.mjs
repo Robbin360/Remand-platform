@@ -73,3 +73,74 @@ test('allowlisted Telegram user approves; recorded as human with auth=telegram_a
   assert.equal(view.attribution_status, 'verified');
   await app.db.query(`update organizations set telegram_chat_id = null where id = $1`, [t.orgId]);
 });
+
+async function withTelegramStub(fn, { failRemove = false } = {}) {
+  const originalFetch = globalThis.fetch;
+  const telegramCalls = [];
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.url ?? String(input);
+    if (url.includes('api.telegram.org/bot')) {
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+      telegramCalls.push({ url, method: init?.method ?? 'GET', body: parsedBody });
+      if (failRemove && url.includes('editMessageReplyMarkup')) throw new Error('Telegram editMessageReplyMarkup unavailable');
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return originalFetch(input, init);
+  };
+
+  process.env.TELEGRAM_BOT_TOKEN = 'test_bot_token';
+  try {
+    return await fn(telegramCalls);
+  } finally {
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test('allowlisted approval calls editMessageReplyMarkup with reply_markup=null', async () => {
+  const t = await tenantWithChat();
+  await app.db.query(`insert into telegram_approvers (organization_id, telegram_user_id) values ($1, 444)`, [t.orgId]);
+  const pending = (await callTool(app.base, t.agentKey, 'request_action', DESTRUCTIVE)).body.result.structuredContent;
+  const removeCall = await withTelegramStub(async (telegramCalls) => {
+    const status = await press(pending.id, 444, 'approve');
+    assert.equal(status, 'approved');
+    const call = telegramCalls.find((item) => item.url.includes('editMessageReplyMarkup'));
+    assert.ok(call, 'editMessageReplyMarkup must be called after approval');
+    assert.ok(call.url.endsWith('/bottest_bot_token/editMessageReplyMarkup'), call.url);
+    assert.equal(call.method, 'POST');
+    assert.deepEqual(call.body, { chat_id: Number(CHAT_ID), message_id: 1, reply_markup: null });
+    return call;
+  });
+  assert.ok(removeCall);
+  await app.db.query(`update organizations set telegram_chat_id = null where id = $1`, [t.orgId]);
+});
+
+test('allowlisted rejection calls editMessageReplyMarkup with reply_markup=null', async () => {
+  const t = await tenantWithChat();
+  await app.db.query(`insert into telegram_approvers (organization_id, telegram_user_id) values ($1, 555)`, [t.orgId]);
+  const pending = (await callTool(app.base, t.agentKey, 'request_action', DESTRUCTIVE)).body.result.structuredContent;
+  await withTelegramStub(async (telegramCalls) => {
+    const status = await press(pending.id, 555, 'reject');
+    assert.equal(status, 'rejected');
+    const call = telegramCalls.find((item) => item.url.includes('editMessageReplyMarkup'));
+    assert.ok(call, 'editMessageReplyMarkup must be called after rejection');
+    assert.deepEqual(call.body, { chat_id: Number(CHAT_ID), message_id: 1, reply_markup: null });
+  });
+  await app.db.query(`update organizations set telegram_chat_id = null where id = $1`, [t.orgId]);
+});
+
+test('editMessageReplyMarkup failure does not break an already persisted approval', async () => {
+  const t = await tenantWithChat();
+  await app.db.query(`insert into telegram_approvers (organization_id, telegram_user_id) values ($1, 666)`, [t.orgId]);
+  const pending = (await callTool(app.base, t.agentKey, 'request_action', DESTRUCTIVE)).body.result.structuredContent;
+  await withTelegramStub(async (telegramCalls) => {
+    const status = await press(pending.id, 666, 'approve');
+    assert.equal(status, 'approved');
+    assert.ok(telegramCalls.some((item) => item.url.includes('editMessageReplyMarkup')));
+  }, { failRemove: true });
+  const audit = (await app.db.query(`select actor, actor_role, metadata from audit_log where entity_id=$1 and event_type='action.decided'`, [pending.id])).rows[0];
+  assert.equal(audit.actor, 'telegram_user_666');
+  assert.equal(audit.actor_role, 'human');
+  assert.equal(audit.metadata.auth, 'telegram_allowlist');
+  await app.db.query(`update organizations set telegram_chat_id = null where id = $1`, [t.orgId]);
+});

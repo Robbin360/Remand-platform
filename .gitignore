@@ -1,6 +1,7 @@
 node_modules/
 .env
 .env.*
+.env.owner
 !.env.example
 build/
 dist/
