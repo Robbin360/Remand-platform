@@ -24,5 +24,8 @@
     "@types/node": "^20.14.0",
     "tsx": "^4.16.0",
     "typescript": "^5.5.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.1"
   }
 }
