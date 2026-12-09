@@ -18,6 +18,45 @@ function firstHeaderValue(value: string | string[] | undefined): string | undefi
   return Array.isArray(value) ? value[0] : value;
 }
 
+async function reconcileNoAdvance(
+  organizationId: string,
+  entry: HookAuditEntry
+): Promise<
+  | { ok: true; acceptedSeq: number; expectedSeq: number; previousHash: string }
+  | { ok: false; status: number; error: string; acceptedSeq: number }
+> {
+  const currentLookup = await supabase
+    .from('hook_installations')
+    .select('last_sequence, last_hash')
+    .eq('organization_id', organizationId)
+    .eq('installation_id', entry.installationId)
+    .maybeSingle();
+  if (currentLookup.error) {
+    return { ok: false, status: 500, error: currentLookup.error.message, acceptedSeq: 0 };
+  }
+  const currentSeqRaw = Number(currentLookup.data?.last_sequence ?? 0);
+  const currentSeq = Number.isSafeInteger(currentSeqRaw) && currentSeqRaw > 0 ? currentSeqRaw : 0;
+  const currentHash = currentSeq > 0 && currentLookup.data?.last_hash ? currentLookup.data.last_hash : HOOK_GENESIS_HASH;
+
+  if (currentSeq >= entry.seq && currentHash === entry.hash) {
+    return { ok: true, acceptedSeq: entry.seq, expectedSeq: entry.seq, previousHash: entry.hash };
+  }
+  if (currentSeq < entry.seq) {
+    return {
+      ok: false,
+      status: 409,
+      error: `gap detected: expected ${currentSeq + 1}, got ${entry.seq}`,
+      acceptedSeq: currentSeq,
+    };
+  }
+  return {
+    ok: false,
+    status: 409,
+    error: `chain mismatch: sequence ${entry.seq} received hash differs from acknowledged sequence ${currentSeq}`,
+    acceptedSeq: currentSeq,
+  };
+}
+
 router.post('/ingest', async (req: Request, res: Response) => {
   const privateKey = process.env.REINS_AUDIT_SIGNING_PRIVATE_KEY;
   const keyId = process.env.REINS_AUDIT_CHECKPOINT_KEY_ID ?? 'reins-audit-root-2026-12';
@@ -133,11 +172,16 @@ router.post('/ingest', async (req: Request, res: Response) => {
         return;
       }
       if (!advanced || advanced.length !== 1) {
-        res.status(409).json({
-          error: `installation sequence changed during ingest; sequence ${entry.seq} was not committed`,
-          acceptedSeq,
-        });
-        return;
+        const reconciled = await reconcileNoAdvance(organizationId, entry);
+        if (!reconciled.ok) {
+          res.status(reconciled.status).json({ error: reconciled.error, acceptedSeq: reconciled.acceptedSeq });
+          return;
+        }
+        acceptedSeq = reconciled.acceptedSeq;
+        acknowledged = entry;
+        expectedSeq = reconciled.expectedSeq;
+        previousHash = reconciled.previousHash;
+        continue;
       }
       continue;
     }
@@ -193,11 +237,16 @@ router.post('/ingest', async (req: Request, res: Response) => {
       return;
     }
     if (!advanced || advanced.length !== 1) {
-      res.status(409).json({
-        error: `installation sequence changed during ingest; sequence ${entry.seq} was not committed`,
-        acceptedSeq,
-      });
-      return;
+      const reconciled = await reconcileNoAdvance(organizationId, entry);
+      if (!reconciled.ok) {
+        res.status(reconciled.status).json({ error: reconciled.error, acceptedSeq: reconciled.acceptedSeq });
+        return;
+      }
+      acceptedSeq = reconciled.acceptedSeq;
+      acknowledged = entry;
+      expectedSeq = reconciled.expectedSeq;
+      previousHash = reconciled.previousHash;
+      continue;
     }
 
     acceptedSeq = entry.seq;

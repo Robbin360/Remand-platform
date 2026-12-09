@@ -4,7 +4,8 @@
 -- Instrucciones: pegá todo este archivo en Supabase → SQL Editor
 -- y ejecutalo. Es idempotente: no borra tablas ni datos existentes.
 -- Después ejecutá, en orden, cada archivo de migrations/ (002 roles agent/approver,
--- 003 corrección append-only de atribución). También son idempotentes.
+-- 003 corrección append-only de atribución, 004 hook installations/tokens,
+-- 005 RLS). También son idempotentes.
 -- =====================================================
 
 -- Extensiones
@@ -168,6 +169,22 @@ create table if not exists hook_installations (
 create index if not exists idx_hook_installations_org on hook_installations(organization_id);
 create index if not exists idx_hook_installations_active on hook_installations(revoked_at);
 
+-- 5c. LEGACY EXTERNAL TABLE NAMES
+-- These names exist in production databases and are part of the RLS table set.
+-- They are reserved here so a fresh self-host schema has the same 11-table RLS
+-- contract; the application itself writes to the canonical action_requests/audit_log tables.
+create table if not exists audit_trail (
+  id uuid primary key default uuid_generate_v4(),
+  legacy_reserved text,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists purchase_requests (
+  id uuid primary key default uuid_generate_v4(),
+  legacy_reserved text,
+  created_at timestamptz not null default now()
+);
+
 -- Deduplicación idempotente del WAL local por tenant + instalación + secuencia.
 -- Los timestamps históricos viven en metadata->>'ts' y no restringen el ingest.
 create unique index if not exists idx_audit_hook_installation_seq
@@ -315,10 +332,10 @@ where organization_id is null and name = 'Infrastructure provisioning requires a
 -- =====================================================
 -- 9. AISLAMIENTO MULTI-TENANT
 -- =====================================================
--- El aislamiento se aplica en la capa de aplicación: cada query se scopea
--- por organization_id según la API key autenticada. La API usa la service key
--- de Supabase, que bypassa RLS; por eso no se presenta RLS como mecanismo de
--- aislamiento ni se habilita aquí.
+-- El aislamiento principal se aplica en la capa de aplicación: cada query se
+-- scopea por organization_id según la API key autenticada. La API usa la service
+-- key de Supabase, que bypassa RLS. Aun así, RLS queda habilitado como defensa
+-- en profundidad mediante migration 005; ver migrations/005_rls.sql.
 
 -- =====================================================
 -- 10. AUDIT LOG APPEND-ONLY (protección a nivel de base)

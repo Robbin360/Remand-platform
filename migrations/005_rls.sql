@@ -8,22 +8,8 @@
 -- creates NO policies, so anon/authenticated are denied by default. service_role
 -- (the API's Supabase service key) bypasses RLS.
 --
--- Legacy external table names are created as empty reserved tables when they do
--- not already exist, so the same 11-table RLS contract works on production and
--- on fresh self-host databases. The application itself writes to the canonical
--- action_requests/audit_log tables.
-
-create table if not exists purchase_requests (
-  id uuid primary key default uuid_generate_v4(),
-  legacy_reserved text,
-  created_at timestamptz not null default now()
-);
-
-create table if not exists audit_trail (
-  id uuid primary key default uuid_generate_v4(),
-  legacy_reserved text,
-  created_at timestamptz not null default now()
-);
+-- audit_trail and purchase_requests already exist in schema.sql; this migration
+-- only enables RLS. It does not create empty tables.
 
 alter table public.action_requests enable row level security;
 alter table public.policies enable row level security;

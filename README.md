@@ -42,7 +42,7 @@ explicitly submits them to Reins. Other MCP servers are out of band.
 ### 1. Database (Supabase)
 
 1. Create a project at [supabase.com](https://supabase.com)
-2. Open the SQL Editor and run the entire `schema.sql` from this repo, then every file in `migrations/` in order (`002_agent_approver_roles.sql`, `003_attribution_correction.sql`)
+2. Open the SQL Editor and run the entire `schema.sql` from this repo, then every file in `migrations/` in order (`002_agent_approver_roles.sql`, `003_attribution_correction.sql`, `004_hook_installations.sql`, `005_rls.sql`)
 3. Grab your project URL and service key (Settings → API)
 
 > `schema.sql` and the migrations are idempotent: they do not drop tables or delete existing data, and they can be run again safely. **Upgrading from 0.5.0:** migration 002 turns every existing tenant key into an *agent* key (it can no longer approve or edit policies). Mint an approver key (below) before you deploy.
@@ -143,7 +143,7 @@ In the agent's MCP config (Claude Desktop, Cursor, Windsurf), use your own URL a
 ## Security model
 
 - **Contextual policies** — same action, different context, different decision (sensitivity, environment, time-of-day, and related fields)
-- **Tenant isolation** — enforced in the application layer by scoping every query to the authenticated organization. The API uses the Supabase service key, which bypasses RLS; RLS is not used as the isolation boundary.
+- **Tenant isolation** — enforced in the application layer by scoping every query to the authenticated organization. The API uses the Supabase service key, which bypasses RLS; RLS is enabled as defense-in-depth by migration 005, but application-layer scoping remains the isolation boundary.
 - **Out-of-band human-in-the-loop** — high-risk actions submitted to Reins pause as `pending`. They can only be decided out of band: by an allowlisted Telegram user (recorded as `actor_role='human'`, `auth='telegram_allowlist'`) or with an approver key (recorded as `actor_role='approver'`, because a key proves who held it, not that a person pressed the button). The agent's own key cannot see the queue, approve, reject, or change policies.
 - **Policy authorship** — every tenant policy records `created_by_role`/`updated_by_role` (`approver`, `admin`, `seed`; rows from before roles are `legacy_unverified`). The database refuses a tenant policy without authorship. Legacy rows can still tighten enforcement but can never auto-approve, and only approver/admin/seed rows are eligible for any signed policy snapshot.
 - **Attribution corrections** — before role-scoped keys (migration 002), decisions made with the shared tenant key were logged as `human`. Migration 003 appends an `attribution.corrected` event for each of them (the original rows are untouched); `get_audit_trail` and `GET /v1/audit` read `audit_log_attributed`, which shows them as `unverified`.

@@ -177,6 +177,75 @@ test('a concurrent lower replay after accepted seq 5 never lowers last_sequence'
   assert.equal(nextResponse.body.acceptedSeq, 6);
 });
 
+test('a legitimate concurrent replay returns idempotent 200 when the conditional update touches zero rows', async (t) => {
+  const { tenant, installationId, installationToken } = await seedInstallation();
+  const first = makeEntry(installationId, 1, 'GENESIS');
+  const second = makeEntry(installationId, 2, first.hash);
+  const third = makeEntry(installationId, 3, second.hash);
+  const fourth = makeEntry(installationId, 4, third.hash);
+  const fifth = makeEntry(installationId, 5, fourth.hash);
+  assert.equal((await ingest(app.base, tenant.agentKey, [first, second, third, fourth, fifth], installationToken)).status, 200);
+
+  // Simulate a request that read the stale pre-seq-5 row, while a concurrent
+  // request commits seq 5 before this request's conditional update runs.
+  await app.db.query(
+    `update hook_installations set last_sequence=4, last_hash=$1, updated_at=now() where organization_id=$2 and installation_id=$3`,
+    [fourth.hash, tenant.orgId, installationId],
+  );
+
+  const fakeSupabase = globalThis.__REINS_FAKE_SUPABASE__;
+  const originalFrom = fakeSupabase.from;
+  fakeSupabase.from = (table) => {
+    const query = originalFrom(table);
+    if (table !== 'hook_installations') return query;
+    const originalUpdate = query.update.bind(query);
+    query.update = (...args) => {
+      originalUpdate(...args);
+      return {
+        eq() { return this; },
+        lt() { return this; },
+        select() { return this; },
+        then(resolve, reject) {
+          app.db.query(
+            `update hook_installations set last_sequence=$1, last_hash=$2, updated_at=now() where organization_id=$3 and installation_id=$4`,
+            [fifth.seq, fifth.hash, tenant.orgId, installationId],
+          ).then(() => resolve({ data: [], error: null }), reject);
+        },
+      };
+    };
+    return query;
+  };
+
+  try {
+    const response = await ingest(app.base, tenant.agentKey, [fifth], installationToken);
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.equal(response.body.acceptedSeq, 5);
+    assert.equal(response.body.checkpoint.seq, 5);
+    assert.equal(response.body.checkpoint.hash, fifth.hash);
+  } finally {
+    fakeSupabase.from = originalFrom;
+  }
+
+  const state = (await app.db.query(
+    `select last_sequence, last_hash from hook_installations where organization_id=$1 and installation_id=$2`,
+    [tenant.orgId, installationId],
+  )).rows[0];
+  assert.equal(state.last_sequence, 5);
+  assert.equal(state.last_hash, fifth.hash);
+});
+
+test('a replay with a different hash is rejected as chain mismatch', async () => {
+  const { tenant, installationId, installationToken } = await seedInstallation();
+  const first = makeEntry(installationId, 1, 'GENESIS');
+  const second = makeEntry(installationId, 2, first.hash);
+  assert.equal((await ingest(app.base, tenant.agentKey, [first, second], installationToken)).status, 200);
+
+  const conflictingReplay = makeEntry(installationId, 2, first.hash, { reason: 'different hash for same sequence' });
+  const response = await ingest(app.base, tenant.agentKey, [conflictingReplay], installationToken);
+  assert.equal(response.status, 409);
+  assert.match(response.body.error, /chain mismatch/);
+});
+
 test('an ALLOW without policy provenance is accepted but annotated as policy-mismatch', async () => {
   const { tenant, installationId, installationToken } = await seedInstallation();
   const entry = makeEntry(installationId, 1, 'GENESIS', { policyHash: undefined });
