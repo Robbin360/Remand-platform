@@ -48,10 +48,56 @@ router.post('/', async (req: Request, res: Response) => {
 
   const { data: existing } = await supabase
     .from('hook_installations')
-    .select('organization_id, installation_id, revoked_at')
+    .select('organization_id, installation_id, revoked_at, last_sequence, last_hash')
     .eq('organization_id', organizationId)
     .eq('installation_id', installationId)
     .maybeSingle();
+
+  if (existing && existing.revoked_at) {
+    // Re-registration intentionally preserves the WAL head: a revoked installation
+    // must not fork the sequence. Only the token and revoked_at change.
+    const rawToken = `reins_inst_${randomBytes(32).toString('base64url')}`;
+    const previousSequence = Number(existing.last_sequence ?? 0);
+    const previousHash = existing.last_hash ?? null;
+    const { data: reactivated, error } = await supabase
+      .from('hook_installations')
+      .update({
+        token_hash: hashKey(rawToken),
+        revoked_at: null,
+        label: parsed.data.label ?? undefined,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('organization_id', organizationId)
+      .eq('installation_id', installationId)
+      .select('last_sequence, last_hash');
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    if (!reactivated || reactivated.length !== 1 || Number(reactivated[0].last_sequence ?? 0) !== previousSequence) {
+      res.status(409).json({ error: 'installation changed during re-registration' });
+      return;
+    }
+
+    await logAudit(
+      'hook_installation.reregistered',
+      'hook_installation',
+      null,
+      caller.role === 'admin' ? 'admin:rest' : `approver_key:${caller.keyId}`,
+      caller.role,
+      { installation_id: installationId, label: parsed.data.label ?? null, previous_sequence: previousSequence },
+      organizationId
+    );
+
+    res.status(200).json({
+      installationId,
+      installationToken: rawToken,
+      lastSequence: previousSequence,
+      lastHash: previousHash,
+      warning: 'Store this token now. It is shown once and cannot be recovered (only its hash is stored).',
+    });
+    return;
+  }
 
   if (existing) {
     res.status(409).json({ error: 'installation already registered; rotate its token explicitly' });

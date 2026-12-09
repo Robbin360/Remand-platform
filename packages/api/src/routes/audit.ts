@@ -121,14 +121,22 @@ router.post('/ingest', async (req: Request, res: Response) => {
       acknowledged = entry;
       expectedSeq = entry.seq;
       previousHash = entry.hash;
-      const advance = await supabase
+      const { data: advanced, error: advanceError } = await supabase
         .from('hook_installations')
         .update({ last_sequence: entry.seq, last_hash: entry.hash, updated_at: new Date().toISOString() })
         .eq('organization_id', organizationId)
         .eq('installation_id', entry.installationId)
-        .lt('last_sequence', entry.seq);
-      if (advance.error) {
-        res.status(500).json({ error: advance.error.message, acceptedSeq });
+        .lt('last_sequence', entry.seq)
+        .select('last_sequence');
+      if (advanceError) {
+        res.status(500).json({ error: advanceError.message, acceptedSeq });
+        return;
+      }
+      if (!advanced || advanced.length !== 1) {
+        res.status(409).json({
+          error: `installation sequence changed during ingest; sequence ${entry.seq} was not committed`,
+          acceptedSeq,
+        });
         return;
       }
       continue;
@@ -173,14 +181,22 @@ router.post('/ingest', async (req: Request, res: Response) => {
       return;
     }
 
-    const advance = await supabase
+    const { data: advanced, error: advanceError } = await supabase
       .from('hook_installations')
       .update({ last_sequence: entry.seq, last_hash: entry.hash, updated_at: new Date().toISOString() })
       .eq('organization_id', organizationId)
       .eq('installation_id', entry.installationId)
-      .lt('last_sequence', entry.seq);
-    if (advance.error) {
-      res.status(500).json({ error: advance.error.message, acceptedSeq });
+      .lt('last_sequence', entry.seq)
+      .select('last_sequence');
+    if (advanceError) {
+      res.status(500).json({ error: advanceError.message, acceptedSeq });
+      return;
+    }
+    if (!advanced || advanced.length !== 1) {
+      res.status(409).json({
+        error: `installation sequence changed during ingest; sequence ${entry.seq} was not committed`,
+        acceptedSeq,
+      });
       return;
     }
 

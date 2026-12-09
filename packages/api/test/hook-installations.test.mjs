@@ -20,14 +20,14 @@ test.after(async () => {
   delete process.env.REINS_AUDIT_CHECKPOINT_KEY_ID;
 });
 
-async function seedInstallation({ revoked = false } = {}) {
+async function seedInstallation({ revoked = false, lastSeq = 0, lastHash = null } = {}) {
   const tenant = await seedTenant(app.db);
   const installationId = randomUUID();
   const installationToken = `reins_inst_${randomUUID()}`;
   await app.db.query(
     `insert into hook_installations (organization_id, installation_id, token_hash, last_sequence, last_hash, revoked_at)
-     values ($1, $2, $3, 0, null, $4)`,
-    [tenant.orgId, installationId, sha(installationToken), revoked ? new Date().toISOString() : null],
+     values ($1, $2, $3, $4, $5, $6)`,
+    [tenant.orgId, installationId, sha(installationToken), lastSeq, lastHash, revoked ? new Date().toISOString() : null],
   );
   return { tenant, installationId, installationToken };
 }
@@ -114,6 +114,31 @@ test('revoked installation rejects ingest with 403', async () => {
   const response = await ingest(tenant, installationToken, [entry]);
   assert.equal(response.status, 403);
   assert.match(response.body.error, /invalid hook installation token/);
+});
+
+test('revoked installation can be re-registered without breaking the WAL head', async () => {
+  const { tenant, installationId } = await seedInstallation({ revoked: true, lastSeq: 5, lastHash: `sha256:${'e'.repeat(64)}` });
+  const stateBefore = (await app.db.query(
+    `select last_sequence, last_hash from hook_installations where organization_id=$1 and installation_id=$2`,
+    [tenant.orgId, installationId],
+  )).rows[0];
+
+  const reregister = await rest(app.base, tenant.approverKey, 'POST', '/v1/hook-installations', { installationId, label: 'owner-local-v2' });
+  assert.equal(reregister.status, 200, JSON.stringify(reregister.body));
+  assert.notEqual(reregister.body.installationToken, undefined);
+
+  const stateAfter = (await app.db.query(
+    `select last_sequence, last_hash, revoked_at from hook_installations where organization_id=$1 and installation_id=$2`,
+    [tenant.orgId, installationId],
+  )).rows[0];
+  assert.equal(stateAfter.last_sequence, stateBefore.last_sequence);
+  assert.equal(stateAfter.last_hash, stateBefore.last_hash);
+  assert.equal(stateAfter.revoked_at, null);
+
+  const next = makeEntry(installationId, 6, `sha256:${'e'.repeat(64)}`);
+  const response = await ingest(tenant, reregister.body.installationToken, [next]);
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.equal(response.body.acceptedSeq, 6);
 });
 
 test('agent key cannot rotate an installation', async () => {
